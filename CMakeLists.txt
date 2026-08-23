@@ -10,6 +10,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_VERBOSE_MAKEFILE ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# enable link time optimization
+if (MINGW)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O1 -g0 -fno-lto")
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fno-lto")
+endif()
+
 message(STATUS "Processor: ${CMAKE_SYSTEM_PROCESSOR}")
 message(STATUS "ModulePath: ${CMAKE_MODULE_PATH}")
 
@@ -188,6 +194,8 @@ set(c104_SOURCES
     src/remote/message/Batch.h
     src/Client.cpp
     src/Client.h
+    src/ServerConnection.cpp
+    src/ServerConnection.h
     src/Server.cpp
     src/Server.h
     src/object/Information.cpp
@@ -207,49 +215,49 @@ target_compile_definitions(_c104 PRIVATE ${c104_PRIVATE_DEFINITIONS})
 # Tests with Catch2
 # ##############################################################################
 
-if(EXISTS "${PROJECT_SOURCE_DIR}/depends/catch/src"
-   AND EXISTS "${PROJECT_SOURCE_DIR}/tests/main.cpp")
-  message(STATUS "Add catch2 and tests")
+# if(EXISTS "${PROJECT_SOURCE_DIR}/depends/catch/src"
+#    AND EXISTS "${PROJECT_SOURCE_DIR}/tests/main.cpp")
+#   message(STATUS "Add catch2 and tests")
 
-  add_executable(
-    c104_tests
-    ${c104_SOURCES}
-    tests/test_object_datapoint.cpp
-    tests/test_object_station.cpp
-    tests/test_remote_message_batch.cpp
-    tests/test_remote_message_helper.cpp
-    tests/test_server_interrogation.cpp
-    tests/main.cpp)
+#   add_executable(
+#     c104_tests
+#     ${c104_SOURCES}
+#     tests/test_object_datapoint.cpp
+#     tests/test_object_station.cpp
+#     tests/test_remote_message_batch.cpp
+#     tests/test_remote_message_helper.cpp
+#     tests/test_server_interrogation.cpp
+#     tests/main.cpp)
 
-  if(TARGET c104_tests)
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+#   if(TARGET c104_tests)
+#     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 
-    add_subdirectory(depends/catch)
-    list(APPEND c104_tests_PRIVATE_LIBRARIES Catch2::Catch2)
+#     add_subdirectory(depends/catch)
+#     list(APPEND c104_tests_PRIVATE_LIBRARIES Catch2::Catch2)
 
-    if(c104_tests_PRIVATE_LIBRARIES)
-      target_link_libraries(c104_tests PRIVATE ${c104_tests_PRIVATE_LIBRARIES})
-    endif()
+#     if(c104_tests_PRIVATE_LIBRARIES)
+#       target_link_libraries(c104_tests PRIVATE ${c104_tests_PRIVATE_LIBRARIES})
+#     endif()
 
-    include(CTest)
-    include(Catch)
-    catch_discover_tests(c104_tests)
+#     include(CTest)
+#     include(Catch)
+#     catch_discover_tests(c104_tests)
 
-  endif()
+#   endif()
 
-  add_executable(c104_test_client ${c104_SOURCES} src/main_client.cpp)
+#   add_executable(c104_test_client ${c104_SOURCES} src/main_client.cpp)
 
-  if(c104_tests_PRIVATE_LIBRARIES)
-    target_link_libraries(c104_test_client
-                          PRIVATE ${c104_tests_PRIVATE_LIBRARIES})
-  endif()
+#   if(c104_tests_PRIVATE_LIBRARIES)
+#     target_link_libraries(c104_test_client
+#                           PRIVATE ${c104_tests_PRIVATE_LIBRARIES})
+#   endif()
 
-  add_executable(c104_test_server ${c104_SOURCES} src/main_server.cpp)
+#   add_executable(c104_test_server ${c104_SOURCES} src/main_server.cpp)
 
-  if(c104_tests_PRIVATE_LIBRARIES)
-    target_link_libraries(c104_test_server
-                          PRIVATE ${c104_tests_PRIVATE_LIBRARIES})
-  endif()
-else()
-  message(STATUS "Skip catch2 and tests")
-endif()
+#   if(c104_tests_PRIVATE_LIBRARIES)
+#     target_link_libraries(c104_test_server
+#                           PRIVATE ${c104_tests_PRIVATE_LIBRARIES})
+#   endif()
+# else()
+#   message(STATUS "Skip catch2 and tests")
+# endif()

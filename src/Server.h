@@ -32,6 +32,7 @@
 #ifndef C104_SERVER_H
 #define C104_SERVER_H
 
+#include "ServerConnection.h"
 #include "remote/Helper.h"
 #include "types.h"
 
@@ -40,6 +41,7 @@
 #include "object/Station.h"
 #include "remote/TransportSecurity.h"
 #include "remote/message/IncomingMessage.h"
+#include <deque>
 
 /**
  * @brief Represents a selection within the server for select-and-execute
@@ -109,11 +111,13 @@ public:
       uint_fast16_t tcp_port = IEC_60870_5_104_DEFAULT_PORT,
       uint_fast16_t tick_rate_ms = 100, uint_fast16_t select_timeout_ms = 10000,
       std::uint_fast8_t max_open_connections = 0,
-      std::shared_ptr<Remote::TransportSecurity> transport_security = nullptr) {
+      std::shared_ptr<Remote::TransportSecurity> transport_security = nullptr,
+      std::size_t connection_history_size = 100) {
     // Not using std::make_shared because the constructor is private.
     auto server = std::shared_ptr<Server>(
         new Server(bind_ip, tcp_port, tick_rate_ms, select_timeout_ms,
-                   max_open_connections, std::move(transport_security)));
+                   max_open_connections, std::move(transport_security),
+                   connection_history_size));
 
     // track reference as weak pointer for safe static callbacks
     void *key = static_cast<void *>(server.get());
@@ -364,6 +368,31 @@ public:
    */
   void setOnConnectCallback(py::object &callable);
 
+  /** Set callback invoked for every precise server connection state change. */
+  void setOnConnectionStateChangeCallback(py::object &callable);
+
+  /** Current established connections, including inactive IEC-104 sessions. */
+  ServerConnectionVector getConnections() const;
+
+  /** Most recent closed/failed connection records, oldest first. */
+  ServerConnectionVector getConnectionHistory() const;
+
+  /** Find a current or historical record by its stable connection ID. */
+  std::shared_ptr<ServerConnection> getConnection(uint64_t connectionId) const;
+
+  /**
+   * Attach a bridge/proxy supplied client identity without destroying
+   * the
+   * socket endpoint observed by this server.
+   */
+  bool setConnectionOrigin(uint64_t connectionId, const std::string &remoteIp,
+                           uint16_t remotePort,
+                           const std::string &correlationId = "");
+
+  std::size_t getConnectionHistorySize() const;
+  void setConnectionHistorySize(std::size_t size);
+  void clearConnectionHistory();
+
   /**
    * @brief getter for tickRate_ms
    * @return minimum interval between two periodic tasks
@@ -512,7 +541,19 @@ private:
   Server(const std::string &bind_ip, std::uint_fast16_t tcp_port,
          std::uint_fast16_t tick_rate_ms, std::uint_fast16_t select_timeout_ms,
          std::uint_fast8_t max_open_connections,
-         std::shared_ptr<Remote::TransportSecurity> transport_security);
+         std::shared_ptr<Remote::TransportSecurity> transport_security,
+         std::size_t connection_history_size);
+
+  void notifyConnectionState(const std::shared_ptr<ServerConnection> &record,
+                             ServerConnectionState state);
+  void archiveConnectionLocked(const std::shared_ptr<ServerConnection> &record);
+  void onTlsSecurityEvent(TLSEventLevel level, int code,
+                          const std::string &message,
+                          const std::string &remoteEndpoint,
+                          const std::string &localEndpoint,
+                          const std::string &tlsVersion,
+                          const std::string &cipherSuite,
+                          const std::string &peerCertificateSha256);
 
   /**
    * @brief Schedules timers for data points associated with servers' stations.
@@ -666,6 +707,19 @@ private:
   /// @brief map of all connections to store connection state
   std::map<IMasterConnection, bool> connectionMap{};
 
+  std::map<IMasterConnection, std::shared_ptr<ServerConnection>>
+      connectionRecords{};
+  std::deque<std::shared_ptr<ServerConnection>> connectionHistory{};
+  struct TlsSessionMetadata {
+    std::string version;
+    std::string cipherSuite;
+    std::string peerCertificateSha256;
+  };
+  std::map<std::pair<std::string, std::string>, TlsSessionMetadata>
+      pendingTlsSessions{};
+  std::atomic_size_t connectionHistorySize{100};
+  static std::atomic_uint64_t connectionSequence;
+
   /// @brief MUTEX Lock to access selectionVEcotr
   mutable Module::GilAwareMutex selection_mutex{"Server::selection_mutex"};
 
@@ -722,6 +776,11 @@ private:
   Module::Callback<bool> py_onConnect{"Server.on_connect",
                                       "(server: c104.Server, ip: str) -> bool"};
 
+  Module::Callback<void> py_onConnectionStateChange{
+      "Server.on_connection_state_change",
+      "(server: c104.Server, connection: c104.ServerConnection, state: "
+      "c104.ServerConnectionState) -> None"};
+
   /// @brief server thread function
   void thread_run();
 
@@ -772,6 +831,12 @@ public:
    * @return
    */
   static bool connectionRequestHandler(void *parameter, const char *ipAddress);
+
+  /** Audit a TCP connection attempt rejected before IEC 104 establishment. */
+  static void connectionAttemptHandler(void *parameter,
+                                       const char *remoteAddress,
+                                       const char *localAddress,
+                                       CS104_ConnectionAttemptResult result);
 
   /**
    * @brief Callback to handle connection state changes

@@ -41,6 +41,111 @@
 using namespace Remote;
 using namespace std::chrono_literals;
 
+namespace {
+std::pair<std::string, uint16_t> splitEndpoint(const std::string &endpoint) {
+  if (endpoint.empty())
+    return {"", 0};
+
+  std::string host;
+  std::string portText;
+  if (endpoint.front() == '[') {
+    const auto close = endpoint.find(']');
+    if (close == std::string::npos)
+      return {endpoint, 0};
+    host = endpoint.substr(1, close - 1);
+    if (close + 1 < endpoint.size() && endpoint[close + 1] == ':')
+      portText = endpoint.substr(close + 2);
+  } else {
+    const auto separator = endpoint.rfind(':');
+    if (separator == std::string::npos ||
+        endpoint.find(':') != separator) { // no port, or unbracketed IPv6
+      return {endpoint, 0};
+    }
+    host = endpoint.substr(0, separator);
+    portText = endpoint.substr(separator + 1);
+  }
+
+  try {
+    const auto port = std::stoul(portText);
+    if (port > 65535)
+      return {host, 0};
+    return {host, static_cast<uint16_t>(port)};
+  } catch (const std::exception &) {
+    return {host, 0};
+  }
+}
+
+ServerConnectionCloseReason
+normalizeCloseReason(const PeerConnectionCloseReason reason) {
+  switch (reason) {
+  case PEER_CONNECTION_CLOSE_REMOTE_OR_IO_ERROR:
+    return ServerConnectionCloseReason::REMOTE_OR_IO_ERROR;
+  case PEER_CONNECTION_CLOSE_LOCAL_REQUEST:
+    return ServerConnectionCloseReason::LOCAL_REQUEST;
+  case PEER_CONNECTION_CLOSE_SERVER_STOPPED:
+    return ServerConnectionCloseReason::SERVER_STOPPED;
+  case PEER_CONNECTION_CLOSE_PROTOCOL_ERROR:
+    return ServerConnectionCloseReason::PROTOCOL_ERROR;
+  case PEER_CONNECTION_CLOSE_T1_TIMEOUT:
+    return ServerConnectionCloseReason::T1_TIMEOUT;
+  case PEER_CONNECTION_CLOSE_T3_TIMEOUT:
+    return ServerConnectionCloseReason::T3_TIMEOUT;
+  case PEER_CONNECTION_CLOSE_SECURITY_ERROR:
+    return ServerConnectionCloseReason::SECURITY_ERROR;
+  case PEER_CONNECTION_CLOSE_UNKNOWN:
+  default:
+    return ServerConnectionCloseReason::UNKNOWN;
+  }
+}
+
+std::string closeReasonMessage(const PeerConnectionCloseReason reason) {
+  switch (reason) {
+  case PEER_CONNECTION_CLOSE_REMOTE_OR_IO_ERROR:
+    return "remote closed connection or transport I/O failed";
+  case PEER_CONNECTION_CLOSE_LOCAL_REQUEST:
+    return "connection closed by local request";
+  case PEER_CONNECTION_CLOSE_SERVER_STOPPED:
+    return "server stopped";
+  case PEER_CONNECTION_CLOSE_PROTOCOL_ERROR:
+    return "invalid IEC 60870-5-104 frame or protocol state";
+  case PEER_CONNECTION_CLOSE_T1_TIMEOUT:
+    return "IEC 60870-5-104 T1 acknowledgement timeout";
+  case PEER_CONNECTION_CLOSE_T3_TIMEOUT:
+    return "IEC 60870-5-104 T3 keepalive timeout";
+  case PEER_CONNECTION_CLOSE_SECURITY_ERROR:
+    return "security layer closed connection";
+  case PEER_CONNECTION_CLOSE_UNKNOWN:
+  default:
+    return "connection closed for an unknown reason";
+  }
+}
+
+ServerConnectionCloseReason normalizeAttemptResult(
+    const CS104_ConnectionAttemptResult result) {
+  switch (result) {
+  case CS104_CONNECTION_ATTEMPT_REJECTED_BY_POLICY:
+    return ServerConnectionCloseReason::POLICY_REJECTED;
+  case CS104_CONNECTION_ATTEMPT_REJECTED_CONNECTION_LIMIT:
+    return ServerConnectionCloseReason::CONNECTION_LIMIT;
+  case CS104_CONNECTION_ATTEMPT_REJECTED_RESOURCE_LIMIT:
+  default:
+    return ServerConnectionCloseReason::RESOURCE_LIMIT;
+  }
+}
+
+std::string attemptResultMessage(const CS104_ConnectionAttemptResult result) {
+  switch (result) {
+  case CS104_CONNECTION_ATTEMPT_REJECTED_BY_POLICY:
+    return "connection rejected by admission policy (including allow/blocklist)";
+  case CS104_CONNECTION_ATTEMPT_REJECTED_CONNECTION_LIMIT:
+    return "server connection limit reached";
+  case CS104_CONNECTION_ATTEMPT_REJECTED_RESOURCE_LIMIT:
+  default:
+    return "no server connection resource available";
+  }
+}
+} // namespace
+
 template <typename T>
 bool areKeysSequential(const std::map<uint_fast16_t, T> &inputMap) {
   if (inputMap.empty()) {
@@ -66,18 +171,24 @@ bool areKeysSequential(const std::map<uint_fast16_t, T> &inputMap) {
 // Define static members
 std::unordered_map<void *, std::weak_ptr<Server>> Server::instanceMap;
 std::mutex Server::instanceMapMutex;
+std::atomic_uint64_t Server::connectionSequence{0};
 
 Server::Server(const std::string &bind_ip, const std::uint_fast16_t tcp_port,
                const std::uint_fast16_t tick_rate_ms,
                const std::uint_fast16_t select_timeout_ms,
                const std::uint_fast8_t max_open_connections,
-               std::shared_ptr<Remote::TransportSecurity> transport_security)
+               std::shared_ptr<Remote::TransportSecurity> transport_security,
+               const std::size_t connection_history_size)
     : ip(bind_ip), port(tcp_port), tickRate_ms(tick_rate_ms),
       selectTimeout_ms(select_timeout_ms),
-      maxOpenConnections(max_open_connections),
-      security(std::move(transport_security)) {
+      security(std::move(transport_security)),
+      connectionHistorySize(connection_history_size),
+      maxOpenConnections(max_open_connections) {
   if (tickRate_ms < 50)
     throw std::range_error("tickRate_ms must be 50 or greater");
+  if (connection_history_size > 10000)
+    throw std::range_error(
+        "connection_history_size must be between 0 and 10000");
 
   // create a new slave/server instance with default connection parameters and
   // default message queue size
@@ -110,6 +221,8 @@ Server::Server(const std::string &bind_ip, const std::uint_fast16_t tcp_port,
   void *key = static_cast<void *>(this);
   CS104_Slave_setConnectionRequestHandler(
       slave, &Server::connectionRequestHandler, key);
+  CS104_Slave_setConnectionAttemptHandler(
+      slave, &Server::connectionAttemptHandler, key);
   CS104_Slave_setConnectionEventHandler(slave, &Server::connectionEventHandler,
                                         key);
   CS104_Slave_setRawMessageHandler(slave, &Server::rawMessageHandler, key);
@@ -120,12 +233,29 @@ Server::Server(const std::string &bind_ip, const std::uint_fast16_t tcp_port,
   CS104_Slave_setReadHandler(slave, &Server::readHandler, key);
   CS104_Slave_setASDUHandler(slave, &Server::asduHandler, key);
 
+  if (security) {
+    security->addEventObserver(this, [this](const TLSEventLevel level,
+                                            const int code,
+                                            const std::string &message,
+                                            const std::string &remoteEndpoint,
+                                            const std::string &localEndpoint,
+                                            const std::string &tlsVersion,
+                                            const std::string &cipherSuite,
+                                            const std::string &fingerprint) {
+      onTlsSecurityEvent(level, code, message, remoteEndpoint, localEndpoint,
+                         tlsVersion, cipherSuite, fingerprint);
+    });
+  }
+
   DEBUG_PRINT(Debug::Server, "Created");
 }
 
 Server::~Server() {
   // stops and destroys the slave
   stop();
+
+  if (security)
+    security->removeEventObserver(this);
 
   {
     std::lock_guard<Module::GilAwareMutex> const st_lock(station_mutex);
@@ -358,7 +488,19 @@ void Server::stop() {
 
   CS104_Slave_stop(slave);
 
-  connectionMap.clear();
+  {
+    std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+    for (const auto &entry : connectionRecords) {
+      entry.second->close(
+          ServerConnectionCloseReason::SERVER_STOPPED,
+          static_cast<int>(PEER_CONNECTION_CLOSE_SERVER_STOPPED),
+          "server stopped");
+      archiveConnectionLocked(entry.second);
+    }
+    connectionRecords.clear();
+    connectionMap.clear();
+    pendingTlsSessions.clear();
+  }
   activeConnections.store(0);
   openConnections.store(0);
 
@@ -394,6 +536,133 @@ bool Server::hasActiveConnections() const {
 
 std::uint_fast8_t Server::getActiveConnectionCount() const {
   return activeConnections.load();
+}
+
+ServerConnectionVector Server::getConnections() const {
+  std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+  ServerConnectionVector result;
+  result.reserve(connectionRecords.size());
+  for (const auto &entry : connectionRecords)
+    result.push_back(entry.second);
+  return result;
+}
+
+ServerConnectionVector Server::getConnectionHistory() const {
+  std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+  return {connectionHistory.begin(), connectionHistory.end()};
+}
+
+std::shared_ptr<ServerConnection>
+Server::getConnection(const uint64_t connectionId) const {
+  std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+  for (const auto &entry : connectionRecords) {
+    if (entry.second->getId() == connectionId)
+      return entry.second;
+  }
+  for (const auto &entry : connectionHistory) {
+    if (entry->getId() == connectionId)
+      return entry;
+  }
+  return nullptr;
+}
+
+bool Server::setConnectionOrigin(const uint64_t connectionId,
+                                 const std::string &remoteIp,
+                                 const uint16_t remotePort,
+                                 const std::string &correlationId) {
+  if (remoteIp.empty() || remotePort == 0)
+    throw std::invalid_argument("remote_ip and remote_port are required");
+
+  auto record = getConnection(connectionId);
+  if (!record)
+    return false;
+  record->setOrigin(remoteIp, remotePort, correlationId);
+  return true;
+}
+
+std::size_t Server::getConnectionHistorySize() const {
+  return connectionHistorySize.load();
+}
+
+void Server::setConnectionHistorySize(const std::size_t size) {
+  if (size > 10000)
+    throw std::range_error(
+        "connection_history_size must be between 0 and 10000");
+  connectionHistorySize.store(size);
+  std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+  while (connectionHistory.size() > size)
+    connectionHistory.pop_front();
+}
+
+void Server::clearConnectionHistory() {
+  std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+  connectionHistory.clear();
+}
+
+void Server::archiveConnectionLocked(
+    const std::shared_ptr<ServerConnection> &record) {
+  const auto limit = connectionHistorySize.load();
+  if (limit == 0)
+    return;
+  connectionHistory.push_back(record);
+  while (connectionHistory.size() > limit)
+    connectionHistory.pop_front();
+}
+
+void Server::notifyConnectionState(
+    const std::shared_ptr<ServerConnection> &record,
+    const ServerConnectionState connectionState) {
+  if (!py_onConnectionStateChange.is_set())
+    return;
+  if (!enabled.load())
+    return; // Do not queue stale callbacks while stop() is draining sockets.
+
+  std::weak_ptr<Server> weakSelf = shared_from_this();
+  scheduleTask([weakSelf, record, connectionState]() {
+    auto self = weakSelf.lock();
+    if (!self)
+      return;
+    Module::ScopedGilAcquire const scoped("Server.on_connection_state_change");
+    self->py_onConnectionStateChange.call(self, record, connectionState);
+  });
+}
+
+void Server::onTlsSecurityEvent(const TLSEventLevel level, const int code,
+                                const std::string &message,
+                                const std::string &remoteEndpoint,
+                                const std::string &localEndpoint,
+                                const std::string &tlsVersion,
+                                const std::string &cipherSuite,
+                                const std::string &peerCertificateSha256) {
+  const auto remote = splitEndpoint(remoteEndpoint);
+  const auto local = splitEndpoint(localEndpoint);
+  if (local.second != port)
+    return; // A TransportSecurity instance may be shared by multiple users.
+
+  if (level == TLS_SEC_EVT_INFO &&
+      code == TLS_EVENT_CODE_INF_SESSION_ESTABLISHED) {
+    std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+    pendingTlsSessions[{remoteEndpoint, localEndpoint}] =
+        {tlsVersion, cipherSuite, peerCertificateSha256};
+    return;
+  }
+
+  if (level != TLS_SEC_EVT_INCIDENT ||
+      code != TLS_EVENT_CODE_ALM_HANDSHAKE_FAILED)
+    return;
+
+  auto record = std::shared_ptr<ServerConnection>(new ServerConnection(
+      ++connectionSequence, remote.first, remote.second, local.first,
+      local.second, true, ServerConnectionState::FAILED));
+  record->close(ServerConnectionCloseReason::TLS_HANDSHAKE_FAILED, code,
+                message);
+  record->setSecurityMetadata(tlsVersion, cipherSuite,
+                              peerCertificateSha256);
+  {
+    std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+    archiveConnectionLocked(record);
+  }
+  notifyConnectionState(record, ServerConnectionState::FAILED);
 }
 
 Object::StationVector Server::getStations() const {
@@ -796,6 +1065,10 @@ void Server::setOnConnectCallback(py::object &callable) {
   py_onConnect.reset(callable);
 }
 
+void Server::setOnConnectionStateChangeCallback(py::object &callable) {
+  py_onConnectionStateChange.reset(callable);
+}
+
 std::uint_fast16_t Server::getTickRate_ms() const { return tickRate_ms; }
 
 bool Server::connectionRequestHandler(void *parameter, const char *ipAddress) {
@@ -823,6 +1096,29 @@ bool Server::connectionRequestHandler(void *parameter, const char *ipAddress) {
   return true;
 }
 
+void Server::connectionAttemptHandler(
+    void *parameter, const char *remoteAddress, const char *localAddress,
+    const CS104_ConnectionAttemptResult result) {
+  const auto instance = getInstance(parameter);
+  if (!instance || !instance->enabled.load())
+    return;
+
+  const auto remote = splitEndpoint(remoteAddress ? remoteAddress : "");
+  const auto local = splitEndpoint(localAddress ? localAddress : "");
+  auto record = std::shared_ptr<ServerConnection>(new ServerConnection(
+      ++connectionSequence, remote.first, remote.second, local.first,
+      local.second, instance->security != nullptr,
+      ServerConnectionState::REJECTED));
+  record->close(normalizeAttemptResult(result), static_cast<int>(result),
+                attemptResultMessage(result));
+  {
+    std::lock_guard<Module::GilAwareMutex> const lock(
+        instance->connection_mutex);
+    instance->archiveConnectionLocked(record);
+  }
+  instance->notifyConnectionState(record, ServerConnectionState::REJECTED);
+}
+
 void Server::connectionEventHandler(void *parameter,
                                     IMasterConnection connection,
                                     CS104_PeerConnectionEvent event) {
@@ -840,8 +1136,13 @@ void Server::connectionEventHandler(void *parameter,
     return;
   }
 
-  char ipAddrStr[60];
-  IMasterConnection_getPeerAddress(connection, ipAddrStr, 60);
+  char ipAddrStr[61]{};
+  char localAddrStr[61]{};
+  IMasterConnection_getPeerAddress(connection, ipAddrStr, 61);
+  IMasterConnection_getLocalAddress(connection, localAddrStr, 61);
+
+  std::shared_ptr<ServerConnection> lifecycleRecord;
+  std::optional<ServerConnectionState> lifecycleState;
 
   {
     std::lock_guard<Module::GilAwareMutex> const lock(
@@ -857,6 +1158,27 @@ void Server::connectionEventHandler(void *parameter,
         instance->activeConnections--;
       }
 
+      auto recordIt = instance->connectionRecords.find(connection);
+      if (recordIt == instance->connectionRecords.end()) {
+        const auto remote = splitEndpoint(ipAddrStr);
+        const auto local = splitEndpoint(localAddrStr);
+        lifecycleRecord =
+            std::shared_ptr<ServerConnection>(new ServerConnection(
+                ++connectionSequence, remote.first, remote.second, local.first,
+                local.second, instance->security != nullptr,
+                ServerConnectionState::ESTABLISHED));
+        const auto tlsMetadata = instance->pendingTlsSessions.find(
+            {std::string(ipAddrStr), std::string(localAddrStr)});
+        if (tlsMetadata != instance->pendingTlsSessions.end()) {
+          lifecycleRecord->setSecurityMetadata(
+              tlsMetadata->second.version, tlsMetadata->second.cipherSuite,
+              tlsMetadata->second.peerCertificateSha256);
+          instance->pendingTlsSessions.erase(tlsMetadata);
+        }
+        instance->connectionRecords[connection] = lifecycleRecord;
+        lifecycleState = ServerConnectionState::ESTABLISHED;
+      }
+
     } else if (event == CS104_CON_EVENT_CONNECTION_CLOSED) {
       // set as invalid receiver
       auto it = instance->connectionMap.find(connection);
@@ -865,6 +1187,18 @@ void Server::connectionEventHandler(void *parameter,
           instance->activeConnections--;
         }
         instance->connectionMap.erase(it);
+      }
+
+      auto recordIt = instance->connectionRecords.find(connection);
+      if (recordIt != instance->connectionRecords.end()) {
+        lifecycleRecord = recordIt->second;
+        const auto reason = IMasterConnection_getCloseReason(connection);
+        lifecycleRecord->close(normalizeCloseReason(reason),
+                               static_cast<int>(reason),
+                               closeReasonMessage(reason));
+        instance->archiveConnectionLocked(lifecycleRecord);
+        instance->connectionRecords.erase(recordIt);
+        lifecycleState = ServerConnectionState::CLOSED;
       }
       // remove selections
 
@@ -889,6 +1223,14 @@ void Server::connectionEventHandler(void *parameter,
         it->second = true;
       }
 
+      auto recordIt = instance->connectionRecords.find(connection);
+      if (recordIt != instance->connectionRecords.end() &&
+          recordIt->second->getState() != ServerConnectionState::ACTIVE) {
+        lifecycleRecord = recordIt->second;
+        lifecycleRecord->setState(ServerConnectionState::ACTIVE);
+        lifecycleState = ServerConnectionState::ACTIVE;
+      }
+
     } else if (event == CS104_CON_EVENT_DEACTIVATED) {
       // set as invalid receiver
       auto it = instance->connectionMap.find(connection);
@@ -898,8 +1240,18 @@ void Server::connectionEventHandler(void *parameter,
         instance->activeConnections--;
         it->second = false;
       }
+      auto recordIt = instance->connectionRecords.find(connection);
+      if (recordIt != instance->connectionRecords.end() &&
+          recordIt->second->getState() != ServerConnectionState::INACTIVE) {
+        lifecycleRecord = recordIt->second;
+        lifecycleRecord->setState(ServerConnectionState::INACTIVE);
+        lifecycleState = ServerConnectionState::INACTIVE;
+      }
     }
   }
+
+  if (lifecycleRecord && lifecycleState)
+    instance->notifyConnectionState(lifecycleRecord, *lifecycleState);
 
   if (debug) {
     end = std::chrono::steady_clock::now();
@@ -1265,6 +1617,14 @@ void Server::rawMessageHandler(void *parameter, IMasterConnection connection,
   if (!instance) {
     DEBUG_PRINT(Debug::Server, "Ignore raw message in shutdown");
     return;
+  }
+
+  if (msgSize > 0) {
+    std::lock_guard<Module::GilAwareMutex> const lock(
+        instance->connection_mutex);
+    const auto record = instance->connectionRecords.find(connection);
+    if (record != instance->connectionRecords.end())
+      record->second->recordActivity(sent, static_cast<std::size_t>(msgSize));
   }
 
   if (sent) {

@@ -1838,13 +1838,80 @@ Example
           "callable"_a)
       .def("__repr__", &Client::toString);
 
+  py::enum_<ServerConnectionState>(m, "ServerConnectionState")
+      .value("ESTABLISHED", ServerConnectionState::ESTABLISHED)
+      .value("ACTIVE", ServerConnectionState::ACTIVE)
+      .value("INACTIVE", ServerConnectionState::INACTIVE)
+      .value("CLOSED", ServerConnectionState::CLOSED)
+      .value("FAILED", ServerConnectionState::FAILED)
+      .value("REJECTED", ServerConnectionState::REJECTED);
+
+  py::enum_<ServerConnectionCloseReason>(m, "ServerConnectionCloseReason")
+      .value("NONE", ServerConnectionCloseReason::NONE)
+      .value("REMOTE_OR_IO_ERROR",
+             ServerConnectionCloseReason::REMOTE_OR_IO_ERROR)
+      .value("LOCAL_REQUEST", ServerConnectionCloseReason::LOCAL_REQUEST)
+      .value("SERVER_STOPPED", ServerConnectionCloseReason::SERVER_STOPPED)
+      .value("PROTOCOL_ERROR", ServerConnectionCloseReason::PROTOCOL_ERROR)
+      .value("T1_TIMEOUT", ServerConnectionCloseReason::T1_TIMEOUT)
+      .value("T3_TIMEOUT", ServerConnectionCloseReason::T3_TIMEOUT)
+      .value("SECURITY_ERROR", ServerConnectionCloseReason::SECURITY_ERROR)
+      .value("TLS_HANDSHAKE_FAILED",
+             ServerConnectionCloseReason::TLS_HANDSHAKE_FAILED)
+      .value("UNKNOWN", ServerConnectionCloseReason::UNKNOWN)
+      .value("POLICY_REJECTED",
+             ServerConnectionCloseReason::POLICY_REJECTED)
+      .value("CONNECTION_LIMIT",
+             ServerConnectionCloseReason::CONNECTION_LIMIT)
+      .value("RESOURCE_LIMIT", ServerConnectionCloseReason::RESOURCE_LIMIT);
+
+  py::class_<ServerConnection, std::shared_ptr<ServerConnection>>(
+      m, "ServerConnection",
+      "Immutable identity and lifecycle record for one server-side client "
+      "connection")
+      .def_property_readonly("id", &ServerConnection::getId)
+      .def_property_readonly("remote_ip", &ServerConnection::getRemoteIP)
+      .def_property_readonly("remote_port", &ServerConnection::getRemotePort)
+      .def_property_readonly("observed_remote_ip",
+                             &ServerConnection::getObservedRemoteIP)
+      .def_property_readonly("observed_remote_port",
+                             &ServerConnection::getObservedRemotePort)
+      .def_property_readonly("local_ip", &ServerConnection::getLocalIP)
+      .def_property_readonly("local_port", &ServerConnection::getLocalPort)
+      .def_property_readonly("correlation_id",
+                             &ServerConnection::getCorrelationId)
+      .def_property_readonly("is_secure", &ServerConnection::isSecure)
+      .def_property_readonly("state", &ServerConnection::getState)
+      .def_property_readonly("attempted_at", &ServerConnection::getAttemptedAt)
+      .def_property_readonly("connected_at", &ServerConnection::getConnectedAt)
+      .def_property_readonly("disconnected_at",
+                             &ServerConnection::getDisconnectedAt)
+      .def_property_readonly("duration", &ServerConnection::getDuration)
+      .def_property_readonly("close_reason", &ServerConnection::getCloseReason)
+      .def_property_readonly("error_code", &ServerConnection::getErrorCode)
+      .def_property_readonly("error_message",
+                             &ServerConnection::getErrorMessage)
+      .def_property_readonly("tls_version", &ServerConnection::getTlsVersion)
+      .def_property_readonly("cipher_suite", &ServerConnection::getCipherSuite)
+      .def_property_readonly("client_certificate_sha256",
+                             &ServerConnection::getClientCertificateSha256)
+      .def_property_readonly("bytes_sent", &ServerConnection::getBytesSent)
+      .def_property_readonly("bytes_received",
+                             &ServerConnection::getBytesReceived)
+      .def_property_readonly("frames_sent", &ServerConnection::getFramesSent)
+      .def_property_readonly("frames_received",
+                             &ServerConnection::getFramesReceived)
+      .def_property_readonly("last_activity_at",
+                             &ServerConnection::getLastActivityAt)
+      .def("__repr__", &ServerConnection::toString);
+
   py::class_<Server, std::shared_ptr<Server>>(
       m, "Server",
       "This class represents a local server and provides access to meta "
       "information and containing stations")
       .def(
           py::init(&Server::create),
-          R"def(__init__(self: c104.Server, ip: str = "0.0.0.0", port: int = 2404, tick_rate_ms: int = 100, select_timeout_ms = 10000, max_connections: int = 0, transport_security: c104.TransportSecurity = None) -> None
+          R"def(__init__(self: c104.Server, ip: str = "0.0.0.0", port: int = 2404, tick_rate_ms: int = 100, select_timeout_ms = 10000, max_connections: int = 0, transport_security: c104.TransportSecurity = None, connection_history_size: int = 100) -> None
 
 create a c104 communication server
 
@@ -1862,6 +1929,8 @@ max_connections: int
     maximum number of clients allowed to connect
 transport_security: c104.TransportSecurity, optional
     TLS configuration object
+connection_history_size: int
+    maximum number of closed or failed connection records retained in memory
 
 Example
 -------
@@ -1869,7 +1938,8 @@ Example
 )def",
           "ip"_a = "0.0.0.0", "port"_a = IEC_60870_5_104_DEFAULT_PORT,
           "tick_rate_ms"_a = 100, "select_timeout_ms"_a = 10000,
-          "max_connections"_a = 0, "transport_security"_a = nullptr)
+          "max_connections"_a = 0, "transport_security"_a = nullptr,
+          "connection_history_size"_a = 100)
       .def_property_readonly(
           "tick_rate_ms", &Server::getTickRate_ms,
           "int: the servers tick rate in milliseconds (read-only)")
@@ -1897,6 +1967,16 @@ Example
                              &Server::getActiveConnectionCount,
                              "int: get number of active (open and not muted) "
                              "connections to clients (read-only)")
+      .def_property_readonly(
+          "connections", &Server::getConnections,
+          "list[c104.ServerConnection]: current transport connections")
+      .def_property_readonly(
+          "connection_history", &Server::getConnectionHistory,
+          "list[c104.ServerConnection]: recent closed/failed connections")
+      .def_property("connection_history_size",
+                    &Server::getConnectionHistorySize,
+                    &Server::setConnectionHistorySize,
+                    "int: bounded in-memory connection history size")
       .def_property_readonly(
           "has_stations", &Server::hasStations,
           "bool: test if the server has at least one station (read-only)")
@@ -1932,6 +2012,14 @@ Example
 -------
 >>> my_server.stop()
 )def")
+      .def("get_connection", &Server::getConnection, "id"_a,
+           "Get a current or historical connection by stable ID.")
+      .def("set_connection_origin", &Server::setConnectionOrigin, "id"_a,
+           "remote_ip"_a, "remote_port"_a, "correlation_id"_a = "",
+           "Attach the real endpoint captured by a TLS bridge/proxy while "
+           "preserving the observed socket endpoint.")
+      .def("clear_connection_history", &Server::clearConnectionHistory,
+           "Clear all retained closed/failed connection records.")
       .def(
           "add_station", &Server::addStation,
           R"def(add_station(self: c104.Server, common_address: int) -> c104.Station | None
@@ -2190,6 +2278,11 @@ Example
 >>> my_server.on_clock_sync(callable=sv_on_clock_sync)
 )def",
           "callable"_a)
+      .def("on_connection_state_change",
+           &Server::setOnConnectionStateChangeCallback,
+           "Register callback (server, connection, state) for exact "
+           "server-side connection lifecycle events.",
+           "callable"_a)
       .def(
           "on_unexpected_message", &Server::setOnUnexpectedMessageCallback,
           R"def(on_unexpected_message(self: c104.Server, callable: collections.abc.Callable[[c104.Server, c104.IncomingMessage, c104.Umc], None]) -> None
@@ -2792,8 +2885,9 @@ Example
 >>> sv_station_1.remove_point(io_address=17)
 )def",
            "io_address"_a)
-      .def("signal_initialized", &Object::Station::sendEndOfInitialization,
-           R"def(signal_initialized(self: c104.Station, cause: c104.Coi) -> None
+      .def(
+          "signal_initialized", &Object::Station::sendEndOfInitialization,
+          R"def(signal_initialized(self: c104.Station, cause: c104.Coi) -> None
 
 signal end of initialization for this station to connected clients
 
@@ -2810,7 +2904,7 @@ Example
 -------
 >>> my_station.signal_initialized(cause=c104.Coi.REMOTE_RESET)
 )def",
-           "cause"_a)
+          "cause"_a)
       .def("__repr__", &Object::Station::toString);
 
   py::class_<Object::DataPoint, std::shared_ptr<Object::DataPoint>>(

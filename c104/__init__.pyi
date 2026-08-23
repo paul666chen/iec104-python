@@ -2,7 +2,7 @@ from __future__ import annotations
 import collections.abc
 import datetime
 import typing
-__all__ = ['Batch', 'BinaryCmd', 'BinaryCounterInfo', 'BinaryCounterQuality', 'BinaryInfo', 'Byte32', 'Client', 'Coi', 'CommandMode', 'Connection', 'ConnectionState', 'Cot', 'Debug', 'Double', 'DoubleCmd', 'DoubleInfo', 'EventState', 'Frz', 'IncomingMessage', 'Information', 'Init', 'Int16', 'Int7', 'NormalizedCmd', 'NormalizedFloat', 'NormalizedInfo', 'OutputCircuits', 'PackedSingle', 'Point', 'ProtectionCircuitInfo', 'ProtectionEventInfo', 'ProtectionStartInfo', 'ProtocolParameters', 'Qoc', 'Qoi', 'Quality', 'ResponseState', 'Rqt', 'ScaledCmd', 'ScaledInfo', 'Server', 'ShortCmd', 'ShortInfo', 'SingleCmd', 'SingleInfo', 'StartEvents', 'Station', 'StatusAndChanged', 'Step', 'StepCmd', 'StepInfo', 'TlsCipher', 'TlsVersion', 'TransportSecurity', 'Type', 'UInt16', 'UInt5', 'UInt7', 'Umc', 'disable_debug', 'enable_debug', 'explain_bytes', 'explain_bytes_dict', 'get_debug_mode', 'set_debug_mode']
+__all__ = ['Batch', 'BinaryCmd', 'BinaryCounterInfo', 'BinaryCounterQuality', 'BinaryInfo', 'Byte32', 'Client', 'Coi', 'CommandMode', 'Connection', 'ConnectionState', 'Cot', 'Debug', 'Double', 'DoubleCmd', 'DoubleInfo', 'EventState', 'Frz', 'IncomingMessage', 'Information', 'Init', 'Int16', 'Int7', 'NormalizedCmd', 'NormalizedFloat', 'NormalizedInfo', 'OutputCircuits', 'PackedSingle', 'Point', 'ProtectionCircuitInfo', 'ProtectionEventInfo', 'ProtectionStartInfo', 'ProtocolParameters', 'Qoc', 'Qoi', 'Quality', 'ResponseState', 'Rqt', 'ScaledCmd', 'ScaledInfo', 'Server', 'ServerConnection', 'ServerConnectionCloseReason', 'ServerConnectionState', 'ShortCmd', 'ShortInfo', 'SingleCmd', 'SingleInfo', 'StartEvents', 'Station', 'StatusAndChanged', 'Step', 'StepCmd', 'StepInfo', 'TlsCipher', 'TlsVersion', 'TransportSecurity', 'Type', 'UInt16', 'UInt5', 'UInt7', 'Umc', 'disable_debug', 'enable_debug', 'explain_bytes', 'explain_bytes_dict', 'get_debug_mode', 'set_debug_mode']
 class Batch:
     """
     This class represents a batch of outgoing monitoring messages of the same station and type
@@ -2522,11 +2522,93 @@ class ScaledInfo(Information):
 
         The setter is available via point.value=xyz
         """
+class ServerConnectionState:
+    ESTABLISHED: typing.ClassVar[ServerConnectionState]
+    ACTIVE: typing.ClassVar[ServerConnectionState]
+    INACTIVE: typing.ClassVar[ServerConnectionState]
+    CLOSED: typing.ClassVar[ServerConnectionState]
+    FAILED: typing.ClassVar[ServerConnectionState]
+    REJECTED: typing.ClassVar[ServerConnectionState]
+    __members__: typing.ClassVar[dict[str, ServerConnectionState]]
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> int: ...
+class ServerConnectionCloseReason:
+    NONE: typing.ClassVar[ServerConnectionCloseReason]
+    REMOTE_OR_IO_ERROR: typing.ClassVar[ServerConnectionCloseReason]
+    LOCAL_REQUEST: typing.ClassVar[ServerConnectionCloseReason]
+    SERVER_STOPPED: typing.ClassVar[ServerConnectionCloseReason]
+    PROTOCOL_ERROR: typing.ClassVar[ServerConnectionCloseReason]
+    T1_TIMEOUT: typing.ClassVar[ServerConnectionCloseReason]
+    T3_TIMEOUT: typing.ClassVar[ServerConnectionCloseReason]
+    SECURITY_ERROR: typing.ClassVar[ServerConnectionCloseReason]
+    TLS_HANDSHAKE_FAILED: typing.ClassVar[ServerConnectionCloseReason]
+    UNKNOWN: typing.ClassVar[ServerConnectionCloseReason]
+    POLICY_REJECTED: typing.ClassVar[ServerConnectionCloseReason]
+    CONNECTION_LIMIT: typing.ClassVar[ServerConnectionCloseReason]
+    RESOURCE_LIMIT: typing.ClassVar[ServerConnectionCloseReason]
+    __members__: typing.ClassVar[dict[str, ServerConnectionCloseReason]]
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> int: ...
+class ServerConnection:
+    @property
+    def id(self) -> int: ...
+    @property
+    def remote_ip(self) -> str: ...
+    @property
+    def remote_port(self) -> int: ...
+    @property
+    def observed_remote_ip(self) -> str: ...
+    @property
+    def observed_remote_port(self) -> int: ...
+    @property
+    def local_ip(self) -> str: ...
+    @property
+    def local_port(self) -> int: ...
+    @property
+    def correlation_id(self) -> str: ...
+    @property
+    def is_secure(self) -> bool: ...
+    @property
+    def state(self) -> ServerConnectionState: ...
+    @property
+    def attempted_at(self) -> datetime.datetime: ...
+    @property
+    def connected_at(self) -> datetime.datetime | None: ...
+    @property
+    def disconnected_at(self) -> datetime.datetime | None: ...
+    @property
+    def duration(self) -> datetime.timedelta | None: ...
+    @property
+    def close_reason(self) -> ServerConnectionCloseReason: ...
+    @property
+    def error_code(self) -> int: ...
+    @property
+    def error_message(self) -> str: ...
+    @property
+    def tls_version(self) -> str | None: ...
+    @property
+    def cipher_suite(self) -> str | None: ...
+    @property
+    def client_certificate_sha256(self) -> str | None: ...
+    @property
+    def bytes_sent(self) -> int: ...
+    @property
+    def bytes_received(self) -> int: ...
+    @property
+    def frames_sent(self) -> int: ...
+    @property
+    def frames_received(self) -> int: ...
+    @property
+    def last_activity_at(self) -> datetime.datetime | None: ...
 class Server:
     """
     This class represents a local server and provides access to meta-information and containing stations
     """
-    def __init__(self, ip: str = "0.0.0.0", port: int = 2404, tick_rate_ms: int = 100, select_timeout_ms = 10000, max_connections: int = 0, transport_security: TransportSecurity | None = None) -> None:
+    def __init__(self, ip: str = "0.0.0.0", port: int = 2404, tick_rate_ms: int = 100, select_timeout_ms = 10000, max_connections: int = 0, transport_security: TransportSecurity | None = None, connection_history_size: int = 100) -> None:
         """
         create a c104 communication server
 
@@ -2567,6 +2649,9 @@ class Server:
         -------
         >>> station_1 = my_server.add_station(common_address=15)
         """
+    def clear_connection_history(self) -> None: ...
+    def get_connection(self, id: int) -> ServerConnection | None: ...
+    def set_connection_origin(self, id: int, remote_ip: str, remote_port: int, correlation_id: str = "") -> bool: ...
     def get_station(self, common_address: int) -> Station | None:
         """
         get a station object via common address
@@ -2669,6 +2754,7 @@ class Server:
         >>>
         >>> my_server.on_connect(callable=sv_on_connect)
         """
+    def on_connection_state_change(self, callable: collections.abc.Callable[[Server, ServerConnection, ServerConnectionState], None]) -> None: ...
     def on_receive_raw(self, callable: collections.abc.Callable[[Server, bytes], None]) -> None:
         """
         set python callback that will be executed on incoming messages
@@ -2847,6 +2933,14 @@ class Server:
         """
         get number of active (open and not muted) connections to clients
         """
+    @property
+    def connections(self) -> list[ServerConnection]: ...
+    @property
+    def connection_history(self) -> list[ServerConnection]: ...
+    @property
+    def connection_history_size(self) -> int: ...
+    @connection_history_size.setter
+    def connection_history_size(self, value: int) -> None: ...
     @property
     def has_active_connections(self) -> bool:
         """

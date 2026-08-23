@@ -31,8 +31,32 @@
 
 #include "TransportSecurity.h"
 #include "Helper.h"
+#include <mbedtls/sha256.h>
+
+#include <iomanip>
 
 using namespace Remote;
+
+namespace {
+std::string certificateSha256(TLSConnection connection) {
+  int certificateSize = 0;
+  uint8_t *certificate =
+      TLSConnection_getPeerCertificate(connection, &certificateSize);
+  if (!certificate || certificateSize <= 0)
+    return {};
+
+  unsigned char digest[32]{};
+  if (mbedtls_sha256(certificate, static_cast<size_t>(certificateSize), digest,
+                     0) != 0)
+    return {};
+
+  std::ostringstream result;
+  result << std::hex << std::setfill('0');
+  for (const unsigned char byte : digest)
+    result << std::setw(2) << static_cast<unsigned int>(byte);
+  return result.str();
+}
+} // namespace
 
 static void debug_handler(void *ctx, int level, const char *file, int line,
                           const char *str) {
@@ -54,20 +78,59 @@ void TransportSecurity::eventHandler(void *parameter, TLSEventLevel eventLevel,
     return;
   }
 
-  char peerAddrBuf[60];
+  char peerAddrBuf[61]{};
+  char localAddrBuf[61]{};
   char *peerAddr = nullptr;
+  char *localAddr = nullptr;
   const char *tlsVersion = "unknown";
+  const char *cipherSuite = nullptr;
+  std::string peerCertificateSha256;
 
   if (con) {
     peerAddr = TLSConnection_getPeerAddress(con, peerAddrBuf);
+    localAddr = TLSConnection_getLocalAddress(con, localAddrBuf);
     tlsVersion = TLSConfigVersion_toString(TLSConnection_getTLSVersion(con));
+    cipherSuite = TLSConnection_getCipherSuite(con);
+    if (eventCode == TLS_EVENT_CODE_INF_SESSION_ESTABLISHED)
+      peerCertificateSha256 = certificateSha256(con);
   }
 
   if (DEBUG_ANY(Debug::Server | Debug::Client)) {
     printf("[c104.TransportSecurity] %s (t: %i, c: %i, version: %s remote-ip: "
            "%s)\n",
-           msg, eventLevel, eventCode, tlsVersion, peerAddr);
+           msg ? msg : "", eventLevel, eventCode, tlsVersion,
+           peerAddr ? peerAddr : "unknown");
   }
+
+  std::vector<SecurityEventObserver> observers;
+  {
+    std::lock_guard<std::mutex> lock(instance->eventObserverMutex);
+    observers.reserve(instance->eventObservers.size());
+    for (const auto &entry : instance->eventObservers)
+      observers.push_back(entry.second);
+  }
+
+  for (const auto &observer : observers) {
+    try {
+      observer(eventLevel, eventCode, msg ? msg : "", peerAddr ? peerAddr : "",
+               localAddr ? localAddr : "", tlsVersion ? tlsVersion : "",
+               cipherSuite ? cipherSuite : "", peerCertificateSha256);
+    } catch (const std::exception &e) {
+      DEBUG_PRINT(Debug::Server,
+                  "TLS event observer failed: " + std::string(e.what()));
+    }
+  }
+}
+
+void TransportSecurity::addEventObserver(void *owner,
+                                         SecurityEventObserver observer) {
+  std::lock_guard<std::mutex> lock(eventObserverMutex);
+  eventObservers[owner] = std::move(observer);
+}
+
+void TransportSecurity::removeEventObserver(void *owner) {
+  std::lock_guard<std::mutex> lock(eventObserverMutex);
+  eventObservers.erase(owner);
 }
 
 TransportSecurity::TransportSecurity(const bool validate,

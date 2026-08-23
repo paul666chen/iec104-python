@@ -50,6 +50,12 @@ namespace Remote {
 class TransportSecurity
     : public std::enable_shared_from_this<TransportSecurity> {
 public:
+  using SecurityEventObserver =
+      std::function<void(TLSEventLevel, int, const std::string &,
+                         const std::string &, const std::string &,
+                         const std::string &, const std::string &,
+                         const std::string &)>;
+
   // noncopyable
   TransportSecurity(const TransportSecurity &) = delete;
   TransportSecurity &operator=(const TransportSecurity &) = delete;
@@ -88,6 +94,12 @@ public:
    */
   static void eventHandler(void *parameter, TLSEventLevel eventLevel,
                            int eventCode, const char *msg, TLSConnection con);
+
+  /** Register an internal observer. The owner key is used for safe removal. */
+  void addEventObserver(void *owner, SecurityEventObserver observer);
+
+  /** Remove an internal observer previously registered by owner. */
+  void removeEventObserver(void *owner);
 
   /**
    * @brief load x509 certificate from file with (optional encrypted) key from
@@ -197,6 +209,9 @@ private:
 
   /// @brief toggle, if this config can still be modified or not
   std::atomic_bool readonly{false};
+
+  std::mutex eventObserverMutex{};
+  std::map<void *, SecurityEventObserver> eventObservers{};
 
 public:
   /**
