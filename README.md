@@ -151,7 +151,6 @@ Read more about the **Classes** and their **Properties** in our [read the docs d
    ```bash
    git clone --depth=1 --branch=main https://github.com/Fraunhofer-FIT-DIEN/iec104-python.git
    cd iec104-python
-   git submodule update --init
    ```
 
 1. Build wheel

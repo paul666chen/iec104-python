@@ -10,17 +10,12 @@ Python C++ pybind11 wrapper for IEC 60870-5-104 SCADA/RTU protocol. The `c104` p
 |------|------|
 | `c104/` | Python package (re-exports `_c104` C++ extension, sets up logging) |
 | `src/` | C++ pybind11 bindings (`python.cpp` is the module entry; `Client.h/.cpp`, `Server.h/.cpp`, `object/`, `remote/`) |
-| `depends/` | Git submodules: `lib60870`, `mbedtls`, `pybind11`, `catch` |
+| `depends/` | Vendored dependency sources: `lib60870`, `mbedtls`, `pybind11`, `catch` |
 | `tests/` | Python scripts + C++ Catch2 tests (`main.cpp` + `test_*.cpp`) |
 | `bin/` | Build scripts for Linux (manylinux Docker), Windows, docs |
 | `docs/` | Sphinx + Breathe + Doxygen docs, hosted on readthedocs |
 
 ## Build (must know)
-
-```bash
-# Required: submodules first
-git submodule update --init
-```
 
 **Linux:** `python3 -m pip wheel .`
 
@@ -74,14 +69,14 @@ To run C++ tests (from build dir): `ctest` or `./c104_tests`.
 
 - **CI:** GitHub Actions on every push. Builds wheel + sdist via `python3 -m build`.
 - **PyPI publish:** Only on tag pushes (`refs/tags/`). Uses trusted publishing (id-token). Package name: `c104`.
-- **ReadTheDocs:** Configured via `.readthedocs.yml` (clones submodules, Python 3.10, Sphinx conf at `docs/source/conf.py`).
+- **ReadTheDocs:** Configured via `.readthedocs.yml` (Python 3.10, Sphinx conf at `docs/source/conf.py`).
 
 ## Key things an agent will get wrong
 
 - **The Python package `__init__.py` is NOT the main source of public API.** Most classes (`Client`, `Server`, `Point`, `Station`, `Connection`, types, enums) are defined in C++ `python.cpp` and re-exported via `vars(_c104)`. Add new public API in C++, not Python.
 - **Type stubs** live in `c104/__init__.pyi` — if you change a C++ binding's signature, update the `.pyi` file.
 - **Build system is CMake + setuptools**, not pure Python. `setup.py` has a custom `CMakeBuild` command.
-- **Submodules are required.** Missing them = build fails. `MANIFEST.in` includes all dependency sources for sdist.
+- **Dependencies are vendored.** A normal clone contains everything needed to build. `MANIFEST.in` includes the required dependency sources for sdist.
 - **`c104` is the pip package name**, not `iec104-python`. The repo name differs from the package name.
 - **New C++ source files** must be added to `c104_SOURCES` in `CMakeLists.txt` (both for `_c104` module AND for the `c104_tests` test executable).
 - **Logging is configured at import time** — `c104/__init__.py` adds a StreamHandler. Buffered stdout (`PYTHONUNBUFFERED=1` required) is warned on import.
