@@ -32,12 +32,14 @@
 #ifndef C104_SERVER_H
 #define C104_SERVER_H
 
+#include "ProtocolParameters.h"
 #include "ServerConnection.h"
 #include "remote/Helper.h"
 #include "types.h"
 
 #include "module/Callback.h"
 #include "module/GilAwareMutex.h"
+#include "module/TaskLimiter.h"
 #include "object/Station.h"
 #include "remote/TransportSecurity.h"
 #include "remote/message/IncomingMessage.h"
@@ -60,7 +62,25 @@ struct Selection {
   uint16_t ca;
   uint32_t ioa;
   IMasterConnection connection;
+  /// @brief id of the owning connection at selection time, see
+  /// Server::getConnectionId(); lib60870 recycles IMasterConnection objects,
+  /// so the raw pointer alone does not identify a peer
+  std::uint64_t connectionId;
   std::chrono::steady_clock::time_point created;
+};
+
+/**
+ * @brief Per-connection bookkeeping of the server.
+ *
+ * lib60870 keeps a fixed pool of master connection objects and hands the same
+ * `IMasterConnection` pointer to a new peer once the previous one closed. The
+ * `id` is unique per Server instance and never reused, so everything that
+ * outlives a single callback (selections, scheduled responses) binds to the id
+ * instead of the pointer.
+ */
+struct PeerConnectionState {
+  std::uint64_t id;
+  bool active;
 };
 
 /**
@@ -120,9 +140,8 @@ public:
                    connection_history_size));
 
     // track reference as weak pointer for safe static callbacks
-    void *key = static_cast<void *>(server.get());
     std::lock_guard<std::mutex> lock(instanceMapMutex);
-    instanceMap[key] = server;
+    instanceMap[server->instanceKey] = server;
 
     return server;
   }
@@ -189,7 +208,7 @@ public:
    * @brief test if the server is currently active
    * @return information on active state of server
    */
-  bool isRunning();
+  bool isRunning() const;
 
   /**
    * @brief Test if Stations exists at this NetworkStation
@@ -209,13 +228,36 @@ public:
   bool isExistingConnection(IMasterConnection connection);
 
   /**
+   * @brief Retrieves the stable id of a master connection.
+   *
+   * The id is assigned when the connection is first seen and changes if
+   * lib60870 reuses the connection object for a new peer, see
+   * PeerConnectionState.
+   *
+   * @param connection The master connection to look up.
+   * @return The id, or an empty optional if the connection is unknown.
+   */
+  std::optional<std::uint64_t>
+  getConnectionId(IMasterConnection connection) const;
+
+  /**
    * @brief Test if Server has open connections to clients
+   *
+   * Reads the counter maintained by the connection events (see
+   * connectionEventHandler) and is therefore safe to call from python and
+   * from connection callbacks.
+   *
    * @return information if at least one connection exists
    */
   bool hasOpenConnections() const;
 
   /**
    * @brief get number of open connections to clients
+   *
+   * Counts every connection lib60870 reported as opened and not yet closed,
+   * independent of its STARTDT/STOPDT state. Use getActiveConnectionCount()
+   * for the active subset.
+   *
    * @return open connection count
    */
   std::uint_fast8_t getOpenConnectionCount() const;
@@ -223,6 +265,10 @@ public:
   /**
    * @brief Test if Server has active (open and not muted) connections to
    * clients
+   *
+   * An active connection is an open connection that completed STARTDT and has
+   * not been deactivated by STOPDT again.
+   *
    * @return information if at least one connection is active
    */
   bool hasActiveConnections() const;
@@ -242,7 +288,8 @@ public:
   /**
    * @brief Retrieves a Station that exists on this Server, identified by the
    * given information object address.
-   * @param ca The common address (CA) that uniquely identifies the Station.
+   * @param commonAddress The common address (CA) that uniquely identifies the
+   * Station.
    * @return A shared pointer to the Station if it exists, or nullptr if no
    * matching Station is found.
    */
@@ -275,10 +322,11 @@ public:
   bool removeStation(std::uint_fast16_t commonAddress);
 
   /**
-   * @brief Get a reference to the protocol parameters to be able to read and
-   * update these
+   * @brief Get a validated view onto the protocol parameters to be able to
+   * read and update these. Writes are range checked and rejected while the
+   * server is running; the view keeps the server alive.
    */
-  CS104_APCIParameters getParameters() const;
+  std::shared_ptr<ProtocolParameters> getParameters() const;
 
   /**
    * @brief set python callback that will be executed on incoming message
@@ -292,7 +340,7 @@ public:
    * @param msg Pointer to the raw message data received.
    * @param msgSize Size of the raw message data received in bytes.
    */
-  void onReceiveRaw(unsigned char *msg, unsigned char msgSize);
+  void onReceiveRaw(unsigned char *msg, int msgSize);
 
   /**
    * @brief set python callback that will be executed on outgoing message
@@ -306,7 +354,7 @@ public:
    * @param msg Pointer to the raw message data received.
    * @param msgSize Size of the raw message data received in bytes.
    */
-  void onSendRaw(unsigned char *msg, unsigned char msgSize);
+  void onSendRaw(unsigned char *msg, int msgSize);
 
   /**
    * @brief set python callback that will be executed on incoming clock sync
@@ -404,22 +452,30 @@ public:
    * @param point datapoint that should be send via server
    * @param cause reason for transmission
    * @param originator address of originator
+   * @param connection answer only this client (e.g. a read request), nullptr
+   * broadcasts to all clients
+   * @param connectionId stable id of connection (see getConnectionId()), the
+   * message is dropped if the connection object was reused by another peer
    * @return information on operation success
    * @throws std::invalid_argument if point type is not supported for this
    * operation
    */
   bool transmit(std::shared_ptr<Object::DataPoint> point,
-                CS101_CauseOfTransmission cause, uint_fast8_t originator = 0);
+                CS101_CauseOfTransmission cause, uint_fast8_t originator = 0,
+                IMasterConnection connection = nullptr,
+                std::optional<std::uint64_t> connectionId = std::nullopt);
 
   /**
    * @brief send a message object to a remote client
    * @param message message that should be send via server
    * @param connection send to a single client identified via internal
    * connection object
+   * @param connectionId stable id of connection (see getConnectionId())
    * @return information on operation success
    */
   bool send(std::shared_ptr<Remote::Message::OutgoingMessage> message,
-            IMasterConnection connection = nullptr);
+            IMasterConnection connection = nullptr,
+            std::optional<std::uint64_t> connectionId = std::nullopt);
 
   /**
    * @brief Sends a batch of messages to connected clients
@@ -443,7 +499,7 @@ public:
    *         otherwise false.
    */
   bool sendBatch(std::shared_ptr<Remote::Message::Batch> batch,
-                 IMasterConnection connection = nullptr);
+                 IMasterConnection connection = nullptr) const;
 
   /**
    * @brief Sends an activation confirmation ASDU to the master connection.
@@ -465,6 +521,28 @@ public:
                                   bool negative = false);
 
   /**
+   * @brief Sends a deactivation confirmation ASDU to the master connection.
+   *
+   * This method clones the incoming DEACTIVATION ASDU into a confirmation
+   * message with the Cause of Transmission set to deactivation confirmation
+   * (CS101_COT_DEACTIVATION_CON). It answers a cancel request the way
+   * sendActivationConfirmation() answers an activation: a positive
+   * confirmation reports that the requester's own matching selection was
+   * cancelled, a negative one that no such selection existed. If the ASDU is
+   * intended for a global common address, it is sent to all connected
+   * stations; otherwise it is sent directly to the requesting connection.
+   *
+   * @param connection The master connection to which the deactivation
+   * confirmation will be sent.
+   * @param asdu The ASDU (Application Service Data Unit) to be cloned and
+   * modified for the confirmation.
+   * @param negative A flag indicating whether the confirmation is negative
+   * (true) or positive (false).
+   */
+  void sendDeactivationConfirmation(IMasterConnection connection,
+                                    CS101_ASDU asdu, bool negative = false);
+
+  /**
    * @brief Sends an activation termination ASDU to the master connection.
    *
    * This method clones and tansforms the incoming ASDU with the Cause of
@@ -476,8 +554,14 @@ public:
    * sent.
    * @param asdu The Application Service Data Unit (ASDU) to be sent, modified
    *             within the function.
+   * @param connectionId If set, the message is only sent while @p connection
+   *             still carries this id (see getConnectionId()), i.e. it is
+   *             dropped if the peer that caused it closed and lib60870 reused
+   *             the connection object for a new peer.
    */
-  void sendActivationTermination(IMasterConnection connection, CS101_ASDU asdu);
+  void sendActivationTermination(
+      IMasterConnection connection, CS101_ASDU asdu,
+      std::optional<std::uint64_t> connectionId = std::nullopt);
 
   /**
    * @brief Sends an End of Initialization message (M_EI_NA_1) to the client.
@@ -493,7 +577,7 @@ public:
    * that specifies the reason for sending the initialization message.
    */
   void sendEndOfInitialization(std::uint_fast16_t commonAddress,
-                               CS101_CauseOfInitialization cause);
+                               CS101_CauseOfInitialization cause) const;
 
   /**
    * @brief Send periodic measurement broadcasts
@@ -526,6 +610,23 @@ public:
   void scheduleTask(const std::function<void()> &task,
                     std::int_fast32_t delay = 0);
 
+  /**
+   * @brief reserve a slot for a task that notifies Python about a peer frame
+   * @param what notification name used in the drop warning
+   * @return token to capture in the task, or nullptr if the notification has
+   * to be dropped because too many notifications are pending
+   */
+  Module::TaskLimiter::Token acquireNotificationToken(const char *what) {
+    return notificationLimiter.acquire(what);
+  }
+
+  /**
+   * @brief access the limiter of peer frame notification tasks (testing)
+   */
+  const Module::TaskLimiter &getNotificationLimiter() const {
+    return notificationLimiter;
+  }
+
 private:
   /**
    * @brief Create a new remote connection handler instance that acts as a
@@ -535,6 +636,7 @@ private:
    * @param tcp_port port for listening to connections from clients
    * @param tick_rate_ms Interval in milliseconds between two cyclic measurement
    * transmissions
+   * @param select_timeout_ms Interval in milliseconds until a select times out
    * @param max_open_connections maximum number of allowed open connections
    * @param transport_security communication encryption instance reference
    */
@@ -566,6 +668,24 @@ private:
   void scheduleDataPointTimer();
 
   /**
+   * @brief Sends a prepared response ASDU to a master connection.
+   *
+   * Existence of the connection (and, if given, its id) is verified and the
+   * ASDU is enqueued while connection_mutex is held, so the connection cannot
+   * be closed and handed to a new peer in between. For the global common
+   * address the ASDU is sent once per station with the station's common
+   * address.
+   *
+   * @param connection The master connection to send to.
+   * @param connectionId If set, the id the connection must still carry.
+   * @param asdu Prepared ASDU, modified in place for the global common address.
+   * @return True if the connection was found and the ASDU was sent.
+   */
+  bool sendToConnection(IMasterConnection connection,
+                        std::optional<std::uint64_t> connectionId,
+                        CS101_ASDU asdu);
+
+  /**
    * @brief Cleans up expired selections within the server.
    *
    * The `cleanupSelections` method removes outdated selections from the
@@ -580,14 +700,22 @@ private:
    * connection.
    *
    * This method iterates over the current selections and removes any selections
-   * that are tied to the provided master connection.
-   * Removed selections will NOT trigger an unselect operation, because the
-   * connection is expected to be lost.
+   * that are tied to the provided master connection id and frees their ASDU
+   * copies. Removed selections will NOT trigger an unselect operation, because
+   * the connection is expected to be lost.
    *
-   * @param connection The master connection whose associated selections are to
-   * be removed.
+   * @param connectionId The id of the master connection whose associated
+   * selections are to be removed, see getConnectionId().
    */
-  void dropConnectionSelections(IMasterConnection connection);
+  void dropConnectionSelections(std::uint64_t connectionId);
+
+  /**
+   * @brief Removes all selections without sending an activation termination.
+   *
+   * Used by stop() and the destructor: the peers are gone and a connection
+   * object reused after a restart must not inherit a selection.
+   */
+  void clearSelections();
 
   /**
    * @brief Cleans up a selection associated with the specified common address
@@ -611,9 +739,11 @@ private:
    * The select method identifies a specific control point based on the details
    * provided in the incoming message. If the selection criteria are met (i.e.,
    * the control point type is valid, or it is not time-expired), the selection
-   * is registered or updated. If the control point is already selected and
-   * conflicts with an existing selection, the method may reject the new
-   * selection.
+   * is registered or updated. If the control point is selected by another
+   * connection and that selection has not expired, the new selection is
+   * rejected. An expired selection of another connection is taken over: its
+   * owner receives an activation termination and @p connection becomes the
+   * owner. A connection without an entry in the connection map cannot select.
    *
    * @param connection The master connection that initiated the selection
    * process.
@@ -625,7 +755,7 @@ private:
    * otherwise.
    */
   bool select(IMasterConnection connection,
-              std::shared_ptr<Remote::Message::IncomingMessage> message);
+              const std::shared_ptr<Remote::Message::IncomingMessage> &message);
 
   /**
    * @brief Cancels a previously made selection and performs necessary cleanup.
@@ -639,6 +769,31 @@ private:
    * to be canceled, including information about the master connection and ASDU.
    */
   void unselect(const Selection &selection);
+
+  /**
+   * @brief Cancels the requesting connection's own selection.
+   *
+   * Handles a command DEACTIVATION: looks up the selection addressed by the
+   * message's common and information object addresses and removes it, but
+   * only if it is owned by @p connection (same stable connection id, see
+   * getConnectionId()) and has not expired. A missing, foreign, unknown or
+   * expired selection is left untouched, so no peer can affect another
+   * peer's selection through a cancel request.
+   *
+   * Unlike unselect() no activation termination is scheduled: the caller
+   * answers with a DEACT_CON that already reports the outcome, and the
+   * cancelled command must never execute afterwards.
+   *
+   * @param connection The master connection that requested the cancellation.
+   * @param message A shared pointer to the incoming DEACTIVATION message
+   * addressing the selection to cancel.
+   *
+   * @return True if the matching selection of this very connection was
+   * removed; false if no cancellable selection exists.
+   */
+  bool cancelSelection(
+      IMasterConnection connection,
+      const std::shared_ptr<Remote::Message::IncomingMessage> &message);
 
   /**
    * @brief Executes a command on a specified data point based on an incoming
@@ -683,6 +838,10 @@ private:
   /// @brief tls handler
   const std::shared_ptr<Remote::TransportSecurity> security{nullptr};
 
+  /// @brief unique key passed to lib60870 as handler parameter and used in
+  /// instanceMap, see Module::nextCallbackKey()
+  void *const instanceKey;
+
   /// @brief vector of stations accessible via this connection
   Object::StationVector stations{};
 
@@ -705,7 +864,10 @@ private:
   mutable Module::GilAwareMutex connection_mutex{"Server::connection_mutex"};
 
   /// @brief map of all connections to store connection state
-  std::map<IMasterConnection, bool> connectionMap{};
+  std::map<IMasterConnection, PeerConnectionState> connectionMap{};
+
+  /// @brief last connection id handed out, guarded by connection_mutex
+  std::uint64_t lastConnectionId{0};
 
   std::map<IMasterConnection, std::shared_ptr<ServerConnection>>
       connectionRecords{};
@@ -726,16 +888,21 @@ private:
   /// @brief vector of all selections
   std::vector<Selection> selectionVector{};
 
-  /// @brief number of active connections
+  /// @brief number of active connections, maintained under connection_mutex
   std::atomic_uint_fast8_t activeConnections{0};
 
-  /// @brief number of open connections
+  /// @brief number of open connections, maintained under connection_mutex by
+  /// connectionEventHandler; never read from lib60870 on a python path
   std::atomic_uint_fast8_t openConnections{0};
 
   /// @brief maximum number of connections (0-255), 0 = no limit
   std::atomic_uint_fast8_t maxOpenConnections{0};
 
   std::priority_queue<Task> tasks;
+
+  /// @brief bounds tasks fed by peer frames (SECURITY)
+  Module::TaskLimiter notificationLimiter{
+      "c104.Server", Module::MAX_PENDING_NOTIFICATION_TASKS};
 
   /// @brief server thread to execute periodic transmission
   std::thread *runThread = nullptr;
@@ -784,6 +951,9 @@ private:
   /// @brief server thread function
   void thread_run();
 
+  /// @brief stop and join the server thread, must not be called from it
+  void stopRunThread();
+
   /// @brief server thread function
   // @todo use callback thread
   // void thread_callback();
@@ -823,6 +993,14 @@ public:
    * been deallocated.
    */
   static std::shared_ptr<Server> getInstance(void *key);
+
+  /**
+   * @brief Key under which this instance is registered for the static lib60870
+   * callbacks, see getInstance().
+   *
+   * @return opaque, process-wide unique token (not the object address)
+   */
+  [[nodiscard]] void *getCallbackKey() const noexcept { return instanceKey; }
 
   /**
    * @brief Callback to accept or decline incoming client connections
@@ -872,15 +1050,15 @@ public:
   static void rawMessageHandler(void *parameter, IMasterConnection connection,
                                 uint_fast8_t *msg, int msgSize, bool sent);
 
-  /**
-   * @brief Callback for reacting on incoming clock sync command and sending
-   * responses
-   * @param parameter reference to custom bound connection data
-   * @param connection reference to internal connection object
-   * @param asdu incoming ASDU packet
-   * @param newtime synchronized current timestamp formated as CP56Time2a
-   * @return if command was handled.. if not it will be passed to asduHandler
-   */
+  // /**
+  //  * @brief Callback for reacting on incoming clock sync command and sending
+  //  * responses
+  //  * @param parameter reference to custom bound connection data
+  //  * @param connection reference to internal connection object
+  //  * @param asdu incoming ASDU packet
+  //  * @param newtime synchronized current timestamp formated as CP56Time2a
+  //  * @return if command was handled.. if not it will be passed to asduHandler
+  //  */
   // static bool clockSyncHandler(void *parameter, IMasterConnection connection,
   // CS101_ASDU asdu, CP56Time2a newtime);
 

@@ -1,5 +1,5 @@
 /**
- * Copyright 2020-2025 Fraunhofer Institute for Applied Information Technology
+ * Copyright 2020-2026 Fraunhofer Institute for Applied Information Technology
  * FIT
  *
  * This file is part of iec104-python.
@@ -32,6 +32,7 @@
 #ifndef C104_REMOTE_CONNECTION_H
 #define C104_REMOTE_CONNECTION_H
 
+#include "ProtocolParameters.h"
 #include "module/Callback.h"
 #include "module/GilAwareMutex.h"
 #include "object/Station.h"
@@ -74,10 +75,8 @@ public:
                        std::move(transport_security), originator_address));
 
     // track reference as weak pointer for safe static callbacks
-    void *key =
-        static_cast<void *>(connection.get()); // Use `this` as a unique key
     std::lock_guard<std::mutex> lock(instanceMapMutex);
-    instanceMap[key] = connection;
+    instanceMap[connection->instanceKey] = connection;
 
     return connection;
   }
@@ -145,6 +144,12 @@ public:
   void disconnect();
 
   /**
+   * @brief Close the connection and release the reference to the owning
+   * client, called if the connection is removed from its client
+   */
+  void detach();
+
+  /**
    * @brief Test if connection to remote server is open
    * @return information on open state
    */
@@ -157,18 +162,35 @@ public:
   bool isMuted() const;
 
   /**
+   * @brief Test if an initialization procedure is still queued for this
+   * connection
+   * @details exposed for the STARTDT_CON flood regression test of
+   * SECURITY.md M13; not part of the python API
+   * @return information on pending initialization state
+   */
+  bool isInitializationPending() const;
+
+  /**
+   * @brief Run a connection initialization as if the queued task had run
+   * @details exposed for the initialization containment regression test of
+   * SECURITY.md M13; not part of the python API
+   * @return true if the initialization could be claimed and was executed
+   */
+  bool runPendingInitializationForTesting();
+
+  /**
    * @brief Mute an open connection to remote server - disable messages from
    * server to client
    * @return information on operation success
    */
-  bool mute();
+  bool mute() const;
 
   /**
    * @brief Unmute an open connection to remote server - enabled messages from
    * server to client
    * @return information on operation success
    */
-  bool unmute();
+  bool unmute() const;
 
   // Client accessors
 
@@ -208,6 +230,10 @@ public:
    * @brief Wait for command confirmation and success information, release
    * outgoing message LOCK for this command and get information on last commands
    * success
+   * @details Returns immediately if the result was already delivered by
+   * setCommandSuccess() before this call, so a fast peer response cannot be
+   * mistaken for a timeout. Blocks up to the client command timeout otherwise,
+   * and reports false on timeout.
    * @param cmdId unique command id
    * @return information on last command success
    */
@@ -265,10 +291,11 @@ public:
   bool removeStation(std::uint_fast16_t commonAddress);
 
   /**
-   * @brief Get a reference to the protocol parameters to be able to read and
-   * update these
+   * @brief Get a validated view onto the protocol parameters to be able to
+   * read and update these. Writes are range checked and rejected unless the
+   * connection is CLOSED; the view keeps the connection alive.
    */
-  CS104_APCIParameters getParameters() const;
+  std::shared_ptr<ProtocolParameters> getParameters() const;
 
   /**
    * @brief set python callback that will be executed on incoming message
@@ -282,7 +309,7 @@ public:
    * @param msg Pointer to the raw message data.
    * @param msgSize Size of the raw message data in bytes.
    */
-  void onReceiveRaw(unsigned char *msg, unsigned char msgSize);
+  void onReceiveRaw(unsigned char *msg, int msgSize);
 
   /**
    * @brief set python callback that will be executed on outgoing message
@@ -296,7 +323,7 @@ public:
    * @param msg Pointer to the raw message data to be sent.
    * @param msgSize Size of the raw message in bytes.
    */
-  void onSendRaw(unsigned char *msg, unsigned char msgSize);
+  void onSendRaw(unsigned char *msg, int msgSize);
 
   /**
    * @brief set python callback that will be executed on connection state
@@ -448,6 +475,14 @@ public:
   static std::shared_ptr<Connection> getInstance(void *key);
 
   /**
+   * @brief Key under which this instance is registered for the static lib60870
+   * callbacks, see getInstance().
+   *
+   * @return opaque, process-wide unique token (not the object address)
+   */
+  [[nodiscard]] void *getCallbackKey() const noexcept { return instanceKey; }
+
+  /**
    * @brief Callback for logging incoming and outgoing byteStreams
    * @param parameter reference to custom bound connection data
    * @param msg pointer to first character of message
@@ -500,6 +535,19 @@ private:
   /// @brief client object reference
   std::weak_ptr<Client> client{};
 
+  /// @brief keeps the TLS configuration alive for as long as the lib60870
+  /// connection (which holds a raw pointer to it) exists, independent of the
+  /// owning client's lifetime
+  std::shared_ptr<Remote::TransportSecurity> security{nullptr};
+
+  /// @brief unique key passed to lib60870 as handler parameter and used in
+  /// instanceMap, see Module::nextCallbackKey()
+  void *const instanceKey;
+
+  /// @brief guards client, which is reset by detach() while other threads
+  /// read it
+  mutable std::mutex client_mutex;
+
   /// @brief MUTEX Lock to access non atomic connection information
   mutable Module::GilAwareMutex connection_mutex{
       "Connection::connection_mutex"};
@@ -530,6 +578,16 @@ private:
 
   /// @brief current state of state machine behaviour
   std::atomic<ConnectionState> state{CLOSED};
+
+  /// @brief token of the initialization task claimed by setMuted(), 0 if no
+  /// initialization is pending
+  /// @details a peer may repeat STARTDT_CON as often as it wants: only the
+  /// caller that flips this value from 0 to a token schedules a task, so a
+  /// frame flood cannot queue one initialization per frame (SECURITY.md M13)
+  std::atomic<std::uint_fast64_t> initClaim{0};
+
+  /// @brief source of unique claim tokens for initClaim
+  std::atomic_uint_fast64_t initClaimSequence{0};
 
   /// @brief timestamp of last successfully connection opening
   std::atomic<std::chrono::system_clock::time_point> connectedAt{};
@@ -595,6 +653,52 @@ private:
    * handler
    */
   void setState(ConnectionState connectionState);
+
+  /**
+   * @brief emit the state change callback and diagnostic for a transition that
+   * was already published to `state` by the caller
+   * @details the callback task holds a notification limiter token, so a peer
+   * that drives transitions faster than the callback runs gets its excess
+   * notifications dropped instead of growing the client task queue. A dropped
+   * notification only loses the callback: the state transition itself is
+   * already published when this is called
+   * @param prev state the caller replaced
+   * @param connectionState state the caller published
+   */
+  void notifyStateChange(ConnectionState prev, ConnectionState connectionState);
+
+  /**
+   * @brief claim the right to schedule the connection initialization
+   * @param claim receives the unique token of the claim on success
+   * @return true if this caller flipped the guard from free to claimed and is
+   * therefore the only one allowed to schedule a task
+   */
+  bool beginInit(std::uint_fast64_t &claim);
+
+  /**
+   * @brief release an initialization claim
+   * @param claim token returned by beginInit(); a claim taken over by a newer
+   * opening leaves the guard untouched
+   */
+  void endInit(std::uint_fast64_t claim);
+
+  /**
+   * @brief drop any initialization claim, used when the connection closes
+   * @details the queued task may have been dropped by a stopped client thread,
+   * so the closing side has to reset the guard instead of waiting for the task
+   */
+  void cancelInit();
+
+  /**
+   * @brief execute a queued connection initialization
+   * @details returns without touching the state if the claim was cancelled or
+   * overtaken by a newer opening while the task waited in the queue. The claim
+   * is released on every exit path and a still muted connection of this
+   * generation is unmuted afterwards even if a step failed
+   * @param claim token returned by beginInit() when the task was scheduled
+   * @param procedure initialization procedure to run
+   */
+  void runInit(std::uint_fast64_t claim, ConnectionInit procedure);
 
 public:
   /**

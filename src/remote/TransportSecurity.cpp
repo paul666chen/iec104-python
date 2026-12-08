@@ -31,6 +31,7 @@
 
 #include "TransportSecurity.h"
 #include "Helper.h"
+#include "module/ThreadOwner.h"
 #include <mbedtls/sha256.h>
 
 #include <iomanip>
@@ -63,9 +64,44 @@ static void debug_handler(void *ctx, int level, const char *file, int line,
   fprintf(stderr, "[c104.TransportSecurity] TLS(%d): %s", level, str);
 }
 
+bool TransportSecurity::isNullCipherSuite(const TLSCipherSuite cipher) {
+  switch (cipher) {
+  case TLSCipherSuite::RSA_WITH_NULL_MD5:
+  case TLSCipherSuite::RSA_WITH_NULL_SHA:
+  case TLSCipherSuite::PSK_WITH_NULL_SHA:
+  case TLSCipherSuite::DHE_PSK_WITH_NULL_SHA:
+  case TLSCipherSuite::RSA_PSK_WITH_NULL_SHA:
+  case TLSCipherSuite::RSA_WITH_NULL_SHA256:
+  case TLSCipherSuite::PSK_WITH_NULL_SHA256:
+  case TLSCipherSuite::PSK_WITH_NULL_SHA384:
+  case TLSCipherSuite::DHE_PSK_WITH_NULL_SHA256:
+  case TLSCipherSuite::DHE_PSK_WITH_NULL_SHA384:
+  case TLSCipherSuite::RSA_PSK_WITH_NULL_SHA256:
+  case TLSCipherSuite::RSA_PSK_WITH_NULL_SHA384:
+  case TLSCipherSuite::ECDH_ECDSA_WITH_NULL_SHA:
+  case TLSCipherSuite::ECDHE_ECDSA_WITH_NULL_SHA:
+  case TLSCipherSuite::ECDH_RSA_WITH_NULL_SHA:
+  case TLSCipherSuite::ECDHE_RSA_WITH_NULL_SHA:
+  case TLSCipherSuite::ECDHE_PSK_WITH_NULL_SHA:
+  case TLSCipherSuite::ECDHE_PSK_WITH_NULL_SHA256:
+  case TLSCipherSuite::ECDHE_PSK_WITH_NULL_SHA384:
+    return true;
+  default:
+    return false;
+  }
+}
+
 void TransportSecurity::eventHandler(void *parameter, TLSEventLevel eventLevel,
                                      int eventCode, const char *msg,
                                      TLSConnection con) {
+  // lib60870 raises TLS events directly on the handshake or connection thread,
+  // so the caller carries no callback key to mark. Declare a wildcard marker
+  // before the shared_ptr is resolved: this thread can never name the object a
+  // python callback may drop the last reference of, and it must not tear that
+  // object down while the handler, the resolved shared_ptr and the lib60870
+  // call stack are still using it.
+  Module::ScopedThreadOwner const owner(Module::ScopedThreadOwner::ANY);
+
   std::shared_ptr<TransportSecurity> instance{};
   try {
     instance = static_cast<TransportSecurity *>(parameter)->shared_from_this();
@@ -78,10 +114,11 @@ void TransportSecurity::eventHandler(void *parameter, TLSEventLevel eventLevel,
     return;
   }
 
-  char peerAddrBuf[61]{};
-  char localAddrBuf[61]{};
-  char *peerAddr = nullptr;
-  char *localAddr = nullptr;
+// lib60870 writes at most 59 chars + NUL into these buffers, keep 61 spare
+  char peerAddrBuf[61] = {0};
+  char localAddrBuf[61] = {0};
+  const char *peerAddr = nullptr;
+  const char *localAddr = nullptr;
   const char *tlsVersion = "unknown";
   const char *cipherSuite = nullptr;
   std::string peerCertificateSha256;
@@ -94,6 +131,12 @@ void TransportSecurity::eventHandler(void *parameter, TLSEventLevel eventLevel,
     if (eventCode == TLS_EVENT_CODE_INF_SESSION_ESTABLISHED)
       peerCertificateSha256 = certificateSha256(con);
   }
+  if (!peerAddr) {
+    peerAddr = "";
+  }
+  if (!msg) {
+    msg = "";
+  }
 
   if (DEBUG_ANY(Debug::Server | Debug::Client)) {
     printf("[c104.TransportSecurity] %s (t: %i, c: %i, version: %s remote-ip: "
@@ -102,40 +145,61 @@ void TransportSecurity::eventHandler(void *parameter, TLSEventLevel eventLevel,
            peerAddr ? peerAddr : "unknown");
   }
 
+  // internal observers run first: they are plain C++ callables that cannot
+  // raise into the python interpreter and must see every event even if the
+  // python callback is unset. Copy the registry so an observer that
+  // unregisters itself does not invalidate the iteration.
   std::vector<SecurityEventObserver> observers;
   {
-    std::lock_guard<std::mutex> lock(instance->eventObserverMutex);
+    std::lock_guard<std::mutex> const lock(instance->eventObserverMutex);
     observers.reserve(instance->eventObservers.size());
     for (const auto &entry : instance->eventObservers)
       observers.push_back(entry.second);
   }
-
   for (const auto &observer : observers) {
     try {
-      observer(eventLevel, eventCode, msg ? msg : "", peerAddr ? peerAddr : "",
-               localAddr ? localAddr : "", tlsVersion ? tlsVersion : "",
+      observer(eventLevel, eventCode, msg ? msg : "",
+               peerAddr ? peerAddr : "", localAddr ? localAddr : "",
+               tlsVersion ? tlsVersion : "",
                cipherSuite ? cipherSuite : "", peerCertificateSha256);
     } catch (const std::exception &e) {
       DEBUG_PRINT(Debug::Server,
                   "TLS event observer failed: " + std::string(e.what()));
     }
   }
+
+  if (instance->py_onEvent.is_set()) {
+    DEBUG_PRINT(Debug::Callback, "CALLBACK TransportSecurity.on_event");
+    Module::ScopedGilAcquire const scoped("TransportSecurity.on_event");
+    std::string const message(msg);
+    std::string const peer(peerAddr);
+    // a raising handler is reported via sys.unraisablehook and stays
+    // registered; the TLS decision itself is made by lib60870 and unaffected
+    instance->py_onEvent.call(instance, eventLevel, eventCode, message, peer);
+  }
+}
+
+void TransportSecurity::setOnEventCallback(py::object &callable) {
+  py_onEvent.reset(callable);
 }
 
 void TransportSecurity::addEventObserver(void *owner,
                                          SecurityEventObserver observer) {
-  std::lock_guard<std::mutex> lock(eventObserverMutex);
+  std::lock_guard<std::mutex> const lock(eventObserverMutex);
   eventObservers[owner] = std::move(observer);
 }
 
 void TransportSecurity::removeEventObserver(void *owner) {
-  std::lock_guard<std::mutex> lock(eventObserverMutex);
+  std::lock_guard<std::mutex> const lock(eventObserverMutex);
   eventObservers.erase(owner);
 }
 
 TransportSecurity::TransportSecurity(const bool validate,
                                      const bool only_known) {
   config = TLSConfiguration_create();
+  if (!config) {
+    throw std::runtime_error("Failed to create TLS configuration");
+  }
   TLSConfiguration_setEventHandler(config, &TransportSecurity::eventHandler,
                                    this);
   TLSConfiguration_setChainValidation(config, validate);
@@ -155,14 +219,20 @@ TransportSecurity::~TransportSecurity() {
   }
 }
 
-void TransportSecurity::setCertificate(const std::string &cert,
-                                       const std::string &key,
-                                       const std::string &passphrase) {
+void TransportSecurity::assertWritable() const {
+  // caller holds config_mutex, so no setter can run concurrently with get()
   if (readonly.load()) {
     throw std::invalid_argument(
         "The configuration has already been passed to a client or server and "
         "can no longer be modified.");
   }
+}
+
+void TransportSecurity::setCertificate(const std::string &cert,
+                                       const std::string &key,
+                                       const std::string &passphrase) {
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
   if (cert.empty()) {
     throw std::invalid_argument("Missing value for cert argument");
   }
@@ -174,28 +244,51 @@ void TransportSecurity::setCertificate(const std::string &cert,
     throw std::invalid_argument("Missing value for key argument");
   }
   if (!file_exists(key)) {
-    throw std::invalid_argument("Provided key filepath does not exist: " +
-                                cert);
+    throw std::invalid_argument("Provided key filepath does not exist: " + key);
   }
-  if (passphrase.empty()) {
-    if (!TLSConfiguration_setOwnKeyFromFile(config, key.c_str(), nullptr)) {
-      throw std::invalid_argument("Passphrase required to decrypt the key");
-    }
-  } else {
-    if (!TLSConfiguration_setOwnKeyFromFile(config, key.c_str(),
-                                            passphrase.c_str())) {
-      throw std::invalid_argument("Invalid passphrase to decrypt the key");
-    }
+
+  // lib60870 offers no way to clear the own certificate chain or key: a second
+  // key load is rejected by mbedtls and a second certificate load would be
+  // appended to the chain, so the own identity can be configured only once
+  if (ownCertificateState == OwnCertificateState::LOADED) {
+    throw std::invalid_argument(
+        "The own certificate has already been set and cannot be replaced, "
+        "create a new TransportSecurity instance instead.");
   }
-  TLSConfiguration_setOwnCertificateFromFile(config, cert.c_str());
+  if (ownCertificateState == OwnCertificateState::FAILED) {
+    throw std::invalid_argument(
+        "A previous attempt to load the own certificate failed and left the "
+        "configuration in an unusable state, create a new TransportSecurity "
+        "instance instead.");
+  }
+
+  // a failed key load leaves the key context empty (mbedtls frees it), so the
+  // call can be retried
+  if (!TLSConfiguration_setOwnKeyFromFile(
+          config, key.c_str(),
+          passphrase.empty() ? nullptr : passphrase.c_str())) {
+    throw std::invalid_argument(
+        passphrase.empty()
+            ? "Failed to load the private key file (invalid key file or "
+              "passphrase required to decrypt the key): " +
+                  key
+            : "Failed to load the private key file (invalid key file or "
+              "invalid passphrase to decrypt the key): " +
+                  key);
+  }
+
+  // the key is set now and cannot be unset again: any failure from here on
+  // poisons the instance, so it is never used with a half-loaded identity
+  if (!TLSConfiguration_setOwnCertificateFromFile(config, cert.c_str())) {
+    ownCertificateState = OwnCertificateState::FAILED;
+    throw std::invalid_argument("Failed to load the certificate file: " + cert);
+  }
+  ownCertificateState = OwnCertificateState::LOADED;
 }
 
 void TransportSecurity::setCACertificate(const std::string &cert) {
-  if (readonly.load()) {
-    throw std::invalid_argument(
-        "The configuration has already been passed to a client or server and "
-        "can no longer be modified.");
-  }
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
   if (cert.empty()) {
     throw std::invalid_argument("Missing value for cert argument");
   }
@@ -203,18 +296,25 @@ void TransportSecurity::setCACertificate(const std::string &cert) {
     throw std::invalid_argument(
         "Provided certificate filepath does not exist: " + cert);
   }
-  TLSConfiguration_addCACertificateFromFile(config, cert.c_str());
+  // note: certificates parsed before a broken one in a PEM bundle stay loaded
+  if (!TLSConfiguration_addCACertificateFromFile(config, cert.c_str())) {
+    throw std::invalid_argument("Failed to load the CA certificate file: " +
+                                cert);
+  }
 }
 
 void TransportSecurity::setCipherSuites(
     const std::vector<TLSCipherSuite> &ciphers) {
-  if (readonly.load()) {
-    throw std::invalid_argument(
-        "The configuration has already been passed to a client or server and "
-        "can no longer be modified.");
-  }
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
   if (ciphers.empty()) {
     throw std::invalid_argument("Missing value for allowed ciphers");
+  }
+  for (const auto &cipher : ciphers) {
+    if (isNullCipherSuite(cipher)) {
+      throw std::invalid_argument(
+          "Cipher suites without encryption (*_WITH_NULL_*) are not allowed");
+    }
   }
 
   TLSConfiguration_clearCipherSuiteList(config);
@@ -226,11 +326,8 @@ void TransportSecurity::setCipherSuites(
 
 void TransportSecurity::setRenegotiationTime(
     const std::optional<std::chrono::milliseconds> &interval) {
-  if (readonly.load()) {
-    throw std::invalid_argument(
-        "The configuration has already been passed to a client or server and "
-        "can no longer be modified.");
-  }
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
   if (interval.has_value()) {
     if (interval.value() < std::chrono::minutes(5) ||
         interval.value() > std::chrono::hours(24)) {
@@ -246,16 +343,13 @@ void TransportSecurity::setRenegotiationTime(
 
 void TransportSecurity::setResumptionInterval(
     const std::optional<std::chrono::seconds> &interval) {
-  if (readonly.load()) {
-    throw std::invalid_argument(
-        "The configuration has already been passed to a client or server and "
-        "can no longer be modified.");
-  }
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
   if (interval.has_value()) {
     if (interval.value() < std::chrono::minutes(5) ||
         interval.value() > std::chrono::hours(168)) {
       throw std::invalid_argument(
-          "The value must be between 1 second and 7 days.");
+          "The value must be between 5 minutes and 7 days.");
     }
     // default: 6 hours
     TLSConfiguration_enableSessionResumption(config, true);
@@ -267,11 +361,8 @@ void TransportSecurity::setResumptionInterval(
 }
 
 void TransportSecurity::addAllowedRemoteCertificate(const std::string &cert) {
-  if (readonly.load()) {
-    throw std::invalid_argument(
-        "The configuration has already been passed to a client or server and "
-        "can no longer be modified.");
-  }
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
   if (cert.empty()) {
     throw std::invalid_argument("Missing value for cert argument");
   }
@@ -279,16 +370,15 @@ void TransportSecurity::addAllowedRemoteCertificate(const std::string &cert) {
     throw std::invalid_argument(
         "Provided certificate filepath does not exist: " + cert);
   }
-  TLSConfiguration_addAllowedCertificateFromFile(config, cert.c_str());
+  if (!TLSConfiguration_addAllowedCertificateFromFile(config, cert.c_str())) {
+    throw std::invalid_argument("Failed to load the certificate file: " + cert);
+  }
 }
 
 void TransportSecurity::setHostnameVerification(
     std::optional<std::string> hostname) {
-  if (readonly.load()) {
-    throw std::invalid_argument(
-        "The configuration has already been passed to a client or server and "
-        "can no longer be modified.");
-  }
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
   if (hostname.has_value()) {
     if (hostname.value().empty()) {
       throw std::invalid_argument("Provided hostname is empty, please provide "
@@ -306,17 +396,38 @@ void TransportSecurity::setHostnameVerification(
 
 void TransportSecurity::setVersion(const TLSConfigVersion min,
                                    const TLSConfigVersion max) {
-  if (readonly.load()) {
-    throw std::invalid_argument(
-        "The configuration has already been passed to a client or server and "
-        "can no longer be modified.");
+  std::lock_guard<std::mutex> const lock(config_mutex);
+  assertWritable();
+  // SSL 3.0, TLS 1.0 and TLS 1.1 do not exist in mbedtls 3.x, such a config
+  // can never complete a handshake
+  for (const auto version : {min, max}) {
+    if (version != TLS_VERSION_NOT_SELECTED && version < TLS_VERSION_TLS_1_2) {
+      throw std::invalid_argument(
+          "TLS versions below 1.2 are not supported, use TLS_1_2 or TLS_1_3");
+    }
   }
-  TLSConfiguration_setMinTlsVersion(config, min);
+  if (min != TLS_VERSION_NOT_SELECTED && max != TLS_VERSION_NOT_SELECTED &&
+      max < min) {
+    throw std::invalid_argument(
+        "The maximum TLS version must not be lower than the minimum version");
+  }
+  // NOT_SELECTED as minimum keeps lib60870's TLS 1.2 floor instead of removing
+  // it
+  TLSConfiguration_setMinTlsVersion(
+      config, min == TLS_VERSION_NOT_SELECTED ? TLS_VERSION_TLS_1_2 : min);
   TLSConfiguration_setMaxTlsVersion(config, max);
 }
 
 TLSConfiguration TransportSecurity::get() {
-  readonly.store(true);
+  {
+    std::lock_guard<std::mutex> const lock(config_mutex);
+    if (ownCertificateState == OwnCertificateState::FAILED) {
+      throw std::invalid_argument(
+          "Loading the own certificate failed, the TransportSecurity "
+          "configuration is unusable.");
+    }
+    readonly.store(true);
+  }
   // set the debug handler for the whole lifetime of this configuration
   if (DEBUG_ANY(Debug::Server | Debug::Client)) {
     TLSConfiguration_setDebugHandler(config, debug_handler);

@@ -2,7 +2,7 @@ from __future__ import annotations
 import collections.abc
 import datetime
 import typing
-__all__ = ['Batch', 'BinaryCmd', 'BinaryCounterInfo', 'BinaryCounterQuality', 'BinaryInfo', 'Byte32', 'Client', 'Coi', 'CommandMode', 'Connection', 'ConnectionState', 'Cot', 'Debug', 'Double', 'DoubleCmd', 'DoubleInfo', 'EventState', 'Frz', 'IncomingMessage', 'Information', 'Init', 'Int16', 'Int7', 'NormalizedCmd', 'NormalizedFloat', 'NormalizedInfo', 'OutputCircuits', 'PackedSingle', 'Point', 'ProtectionCircuitInfo', 'ProtectionEventInfo', 'ProtectionStartInfo', 'ProtocolParameters', 'Qoc', 'Qoi', 'Quality', 'ResponseState', 'Rqt', 'ScaledCmd', 'ScaledInfo', 'Server', 'ServerConnection', 'ServerConnectionCloseReason', 'ServerConnectionState', 'ShortCmd', 'ShortInfo', 'SingleCmd', 'SingleInfo', 'StartEvents', 'Station', 'StatusAndChanged', 'Step', 'StepCmd', 'StepInfo', 'TlsCipher', 'TlsVersion', 'TransportSecurity', 'Type', 'UInt16', 'UInt5', 'UInt7', 'Umc', 'disable_debug', 'enable_debug', 'explain_bytes', 'explain_bytes_dict', 'get_debug_mode', 'set_debug_mode']
+__all__ = ['Batch', 'BinaryCmd', 'BinaryCounterInfo', 'BinaryCounterQuality', 'BinaryInfo', 'Byte32', 'Client', 'Coi', 'CommandMode', 'CommandStage', 'Connection', 'ConnectionState', 'Cot', 'Debug', 'Double', 'DoubleCmd', 'DoubleInfo', 'EventState', 'Frz', 'IncomingMessage', 'Information', 'Init', 'Int16', 'Int7', 'NormalizedCmd', 'NormalizedFloat', 'NormalizedInfo', 'OutputCircuits', 'PackedSingle', 'Point', 'ProtectionCircuitInfo', 'ProtectionEventInfo', 'ProtectionStartInfo', 'ProtocolParameters', 'Qoc', 'Qoi', 'Quality', 'ResponseState', 'Rqt', 'ScaledCmd', 'ScaledInfo', 'Server', 'ServerConnection', 'ServerConnectionCloseReason', 'ServerConnectionState', 'ShortCmd', 'ShortInfo', 'SingleCmd', 'SingleInfo', 'StartEvents', 'Station', 'StatusAndChanged', 'Step', 'StepCmd', 'StepInfo', 'TlsCipher', 'TlsEventLevel', 'TlsVersion', 'TransportSecurity', 'Type', 'UInt16', 'UInt5', 'UInt7', 'Umc', 'disable_debug', 'enable_debug', 'explain_bytes', 'explain_bytes_dict', 'get_debug_mode', 'set_debug_mode']
 class Batch:
     """
     This class represents a batch of outgoing monitoring messages of the same station and type
@@ -250,7 +250,7 @@ class Byte32:
     """
     def __bytes__(self) -> bytes:
         """
-        convert to native bytes (big-endian, the most significant byte first)
+        convert to native bytes (little-endian, least significant byte first) matching the IEC 60870-5-4 wire format
         """
     def __init__(self, value: bytes | int) -> None:
         """
@@ -389,6 +389,10 @@ class Client:
         ----------------
         None
 
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
         Example
         -------
         >>> def cl_on_new_point(client: c104.Client, station: c104.Station, io_address: int, point_type: c104.Type) -> None:
@@ -429,6 +433,10 @@ class Client:
         Callable Returns
         -----------------
         None
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
 
         Example
         -------
@@ -471,6 +479,10 @@ class Client:
         -----------------
         None
 
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
         Example
         -------
         >>> def cl_on_station_initialized(client: c104.Client, station: c104.Station, cause: c104.Coi) -> None:
@@ -485,6 +497,28 @@ class Client:
         Example
         -------
         >>> my_client.reconnect_all()
+        """
+    def remove_connection(self, ip: str, port: int = 2404) -> bool:
+        """
+        close and remove an existing remote server connection from this client
+
+        A removed connection cannot be connected again, add a new connection instead.
+
+        Parameters
+        ----------
+        ip: str
+            remote terminal units ip address
+        port: int
+            remote terminal units port
+
+        Returns
+        -------
+        bool
+            True if the connection was successfully removed, otherwise False.
+
+        Example
+        -------
+        >>> my_client.remove_connection(ip="192.168.50.3", port=2406)
         """
     def start(self) -> None:
         """
@@ -587,6 +621,20 @@ class CommandMode:
     DIRECT: typing.ClassVar[CommandMode]
     SELECT_AND_EXECUTE: typing.ClassVar[CommandMode]
     __members__: typing.ClassVar[dict[str, CommandMode]]
+    @property
+    def name(self) -> str:
+        ...
+    @property
+    def value(self) -> int:
+        ...
+class CommandStage:
+    """
+    This enum selects which phase of a command sequence is transmitted, which allows to control the S/E bit manually.
+    """
+    AUTO: typing.ClassVar[CommandStage]
+    SELECT: typing.ClassVar[CommandStage]
+    EXECUTE: typing.ClassVar[CommandStage]
+    __members__: typing.ClassVar[dict[str, CommandStage]]
     @property
     def name(self) -> str:
         ...
@@ -773,6 +821,14 @@ class Connection:
         ----------------
         None
 
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
+        Notifications are delivered in order by an internal thread. If the callable cannot keep up and 10000 notifications
+        of the owning client are pending (on_receive_raw, on_send_raw and on_unexpected_message of all its connections
+        combined), further notifications are dropped and a warning is printed to stderr at most every 10 seconds.
+
         Example
         -------
         >>> def con_on_receive_raw(connection: c104.Connection, data: bytes) -> None:
@@ -811,6 +867,14 @@ class Connection:
         ----------------
         None
 
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
+        Notifications are delivered in order by an internal thread. If the callable cannot keep up and 10000 notifications
+        of the owning client are pending (on_receive_raw, on_send_raw and on_unexpected_message of all its connections
+        combined), further notifications are dropped and a warning is printed to stderr at most every 10 seconds.
+
         Example
         -------
         >>> def con_on_send_raw(connection: c104.Connection, data: bytes) -> None:
@@ -848,6 +912,10 @@ class Connection:
         Callable Returns
         ----------------
         None
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
 
         Example
         -------
@@ -888,6 +956,14 @@ class Connection:
         Callable Returns
         ----------------
         None
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
+        Notifications are delivered in order by an internal thread. If the callable cannot keep up and 10000 notifications
+        of the owning client are pending (on_receive_raw, on_send_raw and on_unexpected_message of all its connections
+        combined), further notifications are dropped and a warning is printed to stderr at most every 10 seconds.
 
         Example
         -------
@@ -1014,7 +1090,7 @@ class Connection:
     @property
     def protocol_parameters(self) -> ProtocolParameters:
         """
-        read and update protocol parameters
+        read and update protocol parameters (writes are only allowed while the connection is closed)
         """
     @property
     def state(self) -> ConnectionState:
@@ -1271,6 +1347,8 @@ class IncomingMessage:
         -------
         bool
             True, if another information element exists, otherwise False
+
+        Messages passed to callbacks are independent copies: moving their element pointer does not affect message processing.
         """
     @property
     def common_address(self) -> int:
@@ -1688,6 +1766,10 @@ class Point:
         **on_before_read** is called when a client sends a command to report a point (interrogation or read).
         **on_before_auto_transmit** is called when the server reports a measured value interval-based.
 
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
         Example
         -------
         >>> def on_before_auto_transmit_step(point: c104.Point) -> None:
@@ -1725,6 +1807,10 @@ class Point:
         Callable Returns
         ----------------
         None
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
 
         Example
         -------
@@ -1769,6 +1855,13 @@ class Point:
         ----------------
         c104.ResponseState
             send command SUCCESS or FAILURE response
+
+        If the callable returns FAILURE, raises an exception or returns an invalid value, the previous information is restored in the point afterwards and the callable stays registered.
+        SUCCESS and NONE keep the received value. Exceptions are passed to **sys.unraisablehook** with the callable as object.
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
 
         Example
         -------
@@ -1822,6 +1915,10 @@ class Point:
         ----------------
         None
 
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
         Example
         -------
         >>> def on_timer(point: c104.Point) -> None:
@@ -1850,7 +1947,7 @@ class Point:
         >>> if cl_step_point.read():
         >>>     print("read command successful")
         """
-    def transmit(self, cause: Cot, originator: int = 0) -> bool:
+    def transmit(self, cause: Cot, originator: int = 0, stage: CommandStage = ...) -> bool:
         """
         **Server-side point**
         report a measurement value to connected clients
@@ -1864,6 +1961,11 @@ class Point:
             cause of the transmission
         originator: int, optional
             set originator address other than 0 to specify a recipient in server context, not available in client context
+        stage: c104.CommandStage, optional
+            select which phase of the command sequence is transmitted, not available in server context:
+            CommandStage.AUTO follows the point's command transmission mode (default),
+            CommandStage.SELECT sends the select command (S/E=1) only,
+            CommandStage.EXECUTE sends the execute command (S/E=0) only
 
         Raises
         ------
@@ -1879,6 +1981,8 @@ class Point:
         -------
         >>> sv_measurement_point.transmit(cause=c104.Cot.SPONTANEOUS)
         >>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION)
+        >>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.SELECT)
+        >>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.EXECUTE)
         """
     @property
     def command_mode(self) -> CommandMode:
@@ -2226,12 +2330,14 @@ class ProtectionStartInfo(Information):
         """
 class ProtocolParameters:
     """
-    This class is used to configure protocol parameters for server and client
+    This class is used to configure protocol parameters for server and client.
+    Values are validated against the IEC 60870-5-104 ranges and can only be modified
+    while the owning server is stopped or the owning connection is closed.
     """
     @property
     def confirm_interval(self) -> int:
         """
-        maximum interval to acknowledge received messages (seconds) (property name: t2)
+        maximum interval to acknowledge received messages (seconds) (property name: t2), range 1..255
         """
     @confirm_interval.setter
     def confirm_interval(self, value: int) -> None:
@@ -2241,16 +2347,23 @@ class ProtocolParameters:
         Parameters
         ----------
         value: int
-            new timeout in seconds
+            new timeout in seconds, range 1..255
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            value is out of range
+        RuntimeError
+            the owning server is running or the owning connection is not closed
         """
     @property
     def connection_timeout(self) -> int:
         """
-        socket connection timeout (seconds) (property name: t0)
+        socket connection timeout (seconds) (property name: t0), range 1..255
         """
     @connection_timeout.setter
     def connection_timeout(self, value: int) -> None:
@@ -2260,16 +2373,23 @@ class ProtocolParameters:
         Parameters
         ----------
         value: int
-            new timeout in seconds
+            new timeout in seconds, range 1..255
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            value is out of range
+        RuntimeError
+            the owning server is running or the owning connection is not closed
         """
     @property
     def keep_alive_interval(self) -> int:
         """
-        maximum interval without communication, send test frame messages to prove liveness (seconds) (property name: t3)
+        maximum interval without communication, send test frame messages to prove liveness (seconds) (property name: t3), range 1..172800
         """
     @keep_alive_interval.setter
     def keep_alive_interval(self, value: int) -> None:
@@ -2279,16 +2399,23 @@ class ProtocolParameters:
         Parameters
         ----------
         value: int
-            new timeout in seconds
+            new timeout in seconds, range 1..172800 (48 hours)
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            value is out of range
+        RuntimeError
+            the owning server is running or the owning connection is not closed
         """
     @property
     def message_timeout(self) -> int:
         """
-        timeout for sent messages to be acknowledged by counterparty (seconds) (property name: t1)
+        timeout for sent messages to be acknowledged by counterparty (seconds) (property name: t1), range 1..255
         """
     @message_timeout.setter
     def message_timeout(self, value: int) -> None:
@@ -2298,16 +2425,23 @@ class ProtocolParameters:
         Parameters
         ----------
         value: int
-            new timeout in seconds
+            new timeout in seconds, range 1..255
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            value is out of range
+        RuntimeError
+            the owning server is running or the owning connection is not closed
         """
     @property
     def receive_window_size(self) -> int:
         """
-        threshold of unconfirmed incoming messages to send acknowledgments (property name: w)
+        threshold of unconfirmed incoming messages to send acknowledgments (property name: w), range 1..32767 and not larger than send_window_size
         """
     @receive_window_size.setter
     def receive_window_size(self, value: int) -> None:
@@ -2317,16 +2451,23 @@ class ProtocolParameters:
         Parameters
         ----------
         value: int
-            new threshold
+            new threshold, range 1..32767 and not larger than send_window_size (k)
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            value is out of range or larger than send_window_size
+        RuntimeError
+            the owning server is running or the owning connection is not closed
         """
     @property
     def send_window_size(self) -> int:
         """
-        threshold of unconfirmed outgoing messages, before waiting for acknowledgments (property name: k)
+        threshold of unconfirmed outgoing messages, before waiting for acknowledgments (property name: k), range 1..32767 and not smaller than receive_window_size
         """
     @send_window_size.setter
     def send_window_size(self, value: int) -> None:
@@ -2336,11 +2477,18 @@ class ProtocolParameters:
         Parameters
         ----------
         value: int
-            new threshold
+            new threshold, range 1..32767 and not smaller than receive_window_size (w)
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            value is out of range or smaller than receive_window_size
+        RuntimeError
+            the owning server is running or the owning connection is not closed
         """
 class Qoc:
     """
@@ -2704,6 +2852,13 @@ class Server:
         c104.ResponseState
             success or failure of clock sync command
 
+        If the callable raises an exception or returns an invalid value, the clock sync command is answered with a negative confirmation and the callable stays registered.
+        The exception is passed to **sys.unraisablehook** with the callable as object.
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
         Example
         -------
         >>> import datetime
@@ -2746,6 +2901,13 @@ class Server:
         bool
             accept or reject the connection request
 
+        If the callable raises an exception or returns a non-bool value, the connection request is rejected and the callable stays registered.
+        The exception is passed to **sys.unraisablehook** with the callable as object.
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
         Example
         -------
         >>> def sv_on_connect(server: c104.Server, ip: str) -> bool:
@@ -2786,6 +2948,14 @@ class Server:
         ----------------
         None
 
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
+        Notifications are delivered in order by an internal thread. If the callable cannot keep up and 10000 notifications
+        of this server are pending (on_receive_raw, on_send_raw and on_unexpected_message combined), further notifications
+        are dropped and a warning is printed to stderr at most every 10 seconds.
+
         Example
         -------
         >>> def sv_on_receive_raw(server: c104.Server, data: bytes) -> None:
@@ -2823,6 +2993,14 @@ class Server:
         Callable Returns
         ----------------
         None
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
+        Notifications are delivered in order by an internal thread. If the callable cannot keep up and 10000 notifications
+        of this server are pending (on_receive_raw, on_send_raw and on_unexpected_message combined), further notifications
+        are dropped and a warning is printed to stderr at most every 10 seconds.
 
         Example
         -------
@@ -2863,6 +3041,14 @@ class Server:
         Callable Returns
         ----------------
         None
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
+        Notifications are delivered in order by an internal thread. If the callable cannot keep up and 10000 notifications
+        of this server are pending (on_receive_raw, on_send_raw and on_unexpected_message combined), further notifications
+        are dropped and a warning is printed to stderr at most every 10 seconds.
 
         Example
         -------
@@ -2969,7 +3155,8 @@ class Server:
     @property
     def max_connections(self) -> int:
         """
-        maximum number of open connections, 0 = no limit
+        maximum number of open connections, 0 = no limit. While the server is running, a lower limit applies to new
+        connections immediately, a higher limit takes effect at the next start()
         """
     @max_connections.setter
     def max_connections(self, value: int) -> None:
@@ -3003,7 +3190,7 @@ class Server:
     @property
     def protocol_parameters(self) -> ProtocolParameters:
         """
-        read and update protocol parameters
+        read and update protocol parameters (writes are only allowed while the server is stopped)
         """
     @property
     def stations(self) -> list[Station]:
@@ -3251,6 +3438,8 @@ class Station:
             related_auto_return is set, but related_io_address is not set
         ValueError
             related_auto_return is set, but type is not a control type
+        RuntimeError
+            the station's server or client no longer exists
 
         Example
         -------
@@ -3495,7 +3684,8 @@ class StepInfo(Information):
         """
 class TlsCipher:
     """
-    This enum contains all supported TLS cipher suites.
+    This enum contains all TLS cipher suites known to mbedtls. Only a subset is compiled into the bundled mbedtls,
+    suites without encryption (*_WITH_NULL_*) are rejected by TransportSecurity.set_ciphers().
     """
     RSA_WITH_NULL_MD5: typing.ClassVar[TlsCipher]
     RSA_WITH_NULL_SHA: typing.ClassVar[TlsCipher]
@@ -3694,9 +3884,24 @@ class TlsCipher:
     @property
     def value(self) -> int:
         ...
+class TlsEventLevel:
+    """
+    This enum contains the severity levels of TLS security events.
+    """
+    INFO: typing.ClassVar[TlsEventLevel]
+    WARNING: typing.ClassVar[TlsEventLevel]
+    INCIDENT: typing.ClassVar[TlsEventLevel]
+    __members__: typing.ClassVar[dict[str, TlsEventLevel]]
+    @property
+    def name(self) -> str:
+        ...
+    @property
+    def value(self) -> int:
+        ...
 class TlsVersion:
     """
-    This enum contains all supported TLS versions.
+    This enum contains all TLS versions known to lib60870. Only TLS_1_2 and TLS_1_3 are supported by the bundled
+    mbedtls, older versions are rejected by TransportSecurity.set_version().
     """
     NOT_SELECTED: typing.ClassVar[TlsVersion]
     SSL_3_0: typing.ClassVar[TlsVersion]
@@ -3723,13 +3928,23 @@ class TransportSecurity:
         Parameters
         ----------
         validate: bool
-            validate certificates of communication partners (chain and time)
+            validate the certificate chain of communication partners against the configured CA certificates, including the validity period
         only_known: bool
             accept communication only from partners with certificate added to the list of allowed remote certificates
+
+        **Warning:** ``validate=False`` together with ``only_known=False`` performs **no peer authentication** at all: any peer
+        presenting a certificate chain is accepted, which is equivalent to anonymous TLS. Keep at least one of both enabled.
+
+        With ``validate=True`` and ``only_known=False`` every device holding a certificate issued by one of the configured CAs is
+        accepted, so any device certified by the same CA can impersonate the partner. Clients should additionally call
+        **set_hostname_verification()** to bind the connection to the expected server certificate, or use ``only_known=True``
+        together with **add_allowed_remote_certificate()**.
 
         Example
         -------
         >>> tls = c104.TransportSecurity(validate=True, only_known=False)
+        >>> tls.set_ca_certificate(cert="certs/ca.crt")
+        >>> tls.set_hostname_verification(hostname="server.example.com")
         """
     def add_allowed_remote_certificate(self, cert: str) -> None:
         """
@@ -3755,6 +3970,69 @@ class TransportSecurity:
         -------
         >>> tls = c104.TransportSecurity(validate=True, only_known=False)
         >>> tls.add_allowed_remote_certificate(cert="certs/client2.crt")
+        """
+    def on_event(self, callable: collections.abc.Callable[[TransportSecurity, TlsEventLevel, int, str, str], None]) -> None:
+        """
+        set python callback that will be executed on TLS security events
+
+        TLS security events are reported for failed handshakes (e.g. certificate not trusted, expired or revoked, common name
+        mismatch, no shared cipher), insecure TLS versions, and session establishment, renegotiation and resumption.
+        The callback only reports events, it cannot change the decision taken by the TLS layer. Unlike the other settings,
+        the callback can also be set or changed after the configuration has been passed to a client or server.
+
+        Parameters
+        ----------
+        callable: collections.abc.Callable[[c104.TransportSecurity, c104.TlsEventLevel, int, str, str], None]
+            callback function reference, or None to remove the callback
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        ValueError
+            callable signature does not match exactly
+
+        **Callable signature**
+
+        Callable Parameters
+        -------------------
+        tls: c104.TransportSecurity
+            transport security instance
+        level: c104.TlsEventLevel
+            severity of the event
+        code: int
+            lib60870 TLS event code (TLS_EVENT_CODE_* in lib60870's tls_config.h), e.g. 14 for certificate not trusted
+        message: str
+            human-readable description of the event
+        peer: str
+            address of the remote peer, or an empty string if unknown
+
+        Callable Returns
+        ----------------
+        None
+
+        If the callable raises an exception, the exception is passed to **sys.unraisablehook** with the callable as object and
+        the callable stays registered.
+
+        The callable runs on an internal communication thread. Do not call methods that stop or close that thread from within the callable:
+        **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()**.
+        They wait for the thread the callable is running on and would deadlock. Trigger such calls from another thread instead.
+
+        Dropping the last reference to the **c104.TransportSecurity** instance, the **c104.Server**, the **c104.Client** or a
+        **c104.Connection** from within the callable is safe. The TLS layer reports events from its handshake and connection
+        threads, which the library cannot attribute to a single owner, so the handler holds a wildcard thread-owner marker: the
+        teardown is deferred to a neutral thread and the TLS configuration stays alive until the native teardown completed. The
+        callable also stays registered and can be invoked again for later events of the same configuration.
+
+        Example
+        -------
+        >>> def tls_on_event(tls: c104.TransportSecurity, level: c104.TlsEventLevel, code: int, message: str, peer: str) -> None:
+        >>>     print("TLS {0} ({1}) from {2}: {3}".format(level, code, peer, message))
+        >>>
+        >>> tls = c104.TransportSecurity(validate=True, only_known=False)
+        >>> tls.on_event(callable=tls_on_event)
         """
     def set_ca_certificate(self, cert: str) -> None:
         """
@@ -3804,6 +4082,12 @@ class TransportSecurity:
             config is readonly and cannot be modified further
         ValueError
             failed to load the certificate file, the private key file or failed decrypting the private key
+        ValueError
+            a certificate has already been set, or a previous attempt failed after the private key was loaded
+
+        The own certificate can be set only once per instance, it cannot be replaced. If loading the certificate fails after
+        the private key was accepted, the instance becomes unusable: further calls raise and passing it to a client or server
+        raises a ValueError. Create a new **c104.TransportSecurity** instance in both cases.
 
         Example
         -------
@@ -3830,7 +4114,10 @@ class TransportSecurity:
         ValueError
             config is readonly and cannot be modified further
         ValueError
-            list is empty or contains invalid cipher suites
+            list is empty or contains a cipher suite without encryption (``*_WITH_NULL_*``)
+
+        Only cipher suites compiled into the bundled mbedtls can be negotiated, others are skipped during the handshake. If none
+        of the configured suites is available, every handshake fails.
 
         Example
         -------
@@ -3882,13 +4169,17 @@ class TransportSecurity:
         sets the renegotiation interval
 
         This defines how often the TLS connection should renegotiate. If no interval is
-        specified (None), it disables automatic renegotiation.
-        Per default renegotiation is disabled.
+        specified (None), it disables automatic, locally initiated renegotiation.
+        Per default no automatic renegotiation is performed.
+
+        **Note:** this setting only controls the periodic renegotiation initiated by this side. Renegotiation requested by the
+        peer is still accepted by the underlying TLS library (lib60870 offers no option to refuse it), including peers that do not
+        support secure renegotiation (RFC 5746). TLS 1.3 connections are not affected, TLS 1.3 has no renegotiation.
 
         Parameters
         ----------
         interval: datetime.timedelta, optional
-            The interval as a ``datetime.timedelta`` object. If ``None``, renegotiation is disabled.
+            The interval as a ``datetime.timedelta`` object. If ``None``, automatic renegotiation is disabled.
 
         Returns
         -------
@@ -3945,9 +4236,9 @@ class TransportSecurity:
         Parameters
         ----------
         min: c104.TlsVersion
-            minimum required TLS version for communication
+            minimum required TLS version for communication, ``NOT_SELECTED`` keeps the TLS 1.2 floor
         max: c104.TlsVersion
-            maximum allowed TLS version for communication
+            maximum allowed TLS version for communication, ``NOT_SELECTED`` means no upper limit
 
         Returns
         -------
@@ -3957,12 +4248,13 @@ class TransportSecurity:
         ------
         ValueError
             config is readonly and cannot be modified further
-
+        ValueError
+            a version below TLS 1.2 is requested (not supported by the bundled mbedtls) or max is lower than min
 
         Example
         -------
         >>> tls = c104.TransportSecurity(validate=True, only_known=False)
-        >>> tls.set_version(min=c104.TLSVersion.TLS_1_2, max=c104.TLSVersion.TLS_1_2)
+        >>> tls.set_version(min=c104.TlsVersion.TLS_1_2, max=c104.TlsVersion.TLS_1_3)
         """
 class Type:
     """

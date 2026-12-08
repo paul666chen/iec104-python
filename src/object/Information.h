@@ -1,5 +1,5 @@
 /**
- * Copyright 2024-2025 Fraunhofer Institute for Applied Information Technology
+ * Copyright 2024-2026 Fraunhofer Institute for Applied Information Technology
  * FIT
  *
  * This file is part of iec104-python.
@@ -32,6 +32,7 @@
 #ifndef C104_OBJECT_INFORMATION_H
 #define C104_OBJECT_INFORMATION_H
 
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <variant>
@@ -44,7 +45,7 @@ namespace Object {
 
 class Information : public std::enable_shared_from_this<Information> {
 private:
-  std::mutex mtx;
+  mutable std::mutex mtx;
 
 protected:
   /// @brief timestamp of information value generation, optional
@@ -54,7 +55,7 @@ protected:
   std::chrono::system_clock::time_point processed_at;
 
   /// @brief toggle, if modification is allowed or not
-  bool readonly;
+  std::atomic_bool readonly;
 
   /// @brief retrieve the primary value property - must be implemented by child
   /// classes
@@ -80,6 +81,36 @@ public:
                            recorded_at = std::nullopt,
                        bool readonly = false);
 
+  /**
+   * @brief copy the state of another instance, used by clone() only
+   * @details does not lock other.mtx, clone() holds it during the copy
+   */
+  Information(const Information &other)
+      : std::enable_shared_from_this<Information>(),
+        recorded_at(other.recorded_at), processed_at(other.processed_at),
+        readonly(other.readonly.load()) {}
+  Information &operator=(const Information &) = delete;
+
+  /**
+   * @brief create an independent deep copy of the same dynamic type
+   * @details used by DataPoint::setInfo(), so one python object assigned to
+   * several points never becomes shared mutable state, and normalising the
+   * timestamp never modifies the caller's object
+   * @return new instance with identical values
+   */
+  [[nodiscard]] std::shared_ptr<Information> clone() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return cloneUnlocked();
+  }
+
+  /**
+   * @brief copy this instance, caller holds mtx - must be implemented by
+   * child classes
+   */
+  [[nodiscard]] virtual std::shared_ptr<Information> cloneUnlocked() const {
+    return std::make_shared<Information>(*this);
+  }
+
   // destructor
   virtual ~Information() = default;
 
@@ -93,8 +124,9 @@ public:
   /// @brief update the primary quality property from variant
   virtual void setQuality(InfoQuality val);
 
-  [[nodiscard]] const std::optional<std::chrono::system_clock::time_point> &
+  [[nodiscard]] std::optional<std::chrono::system_clock::time_point>
   getRecordedAt() const {
+    std::lock_guard<std::mutex> lock(mtx);
     return recorded_at;
   }
 
@@ -102,6 +134,7 @@ public:
   setRecordedAt(std::optional<std::chrono::system_clock::time_point> val);
 
   [[nodiscard]] std::chrono::system_clock::time_point getProcessedAt() const {
+    std::lock_guard<std::mutex> lock(mtx);
     return processed_at;
   }
 
@@ -167,6 +200,10 @@ public:
   [[nodiscard]] static std::string name() { return "SingleInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<SingleInfo>(*this);
+  }
 };
 
 /**
@@ -216,6 +253,10 @@ public:
   [[nodiscard]] static std::string name() { return "SingleCmd"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<SingleCmd>(*this);
+  }
 };
 
 /**
@@ -253,6 +294,10 @@ public:
   [[nodiscard]] static std::string name() { return "DoubleInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<DoubleInfo>(*this);
+  }
 };
 
 /**
@@ -302,6 +347,10 @@ public:
   [[nodiscard]] static std::string name() { return "DoubleCmd"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<DoubleCmd>(*this);
+  }
 };
 
 /**
@@ -347,6 +396,10 @@ public:
   [[nodiscard]] static std::string name() { return "StepInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<StepInfo>(*this);
+  }
 };
 
 /**
@@ -396,6 +449,10 @@ public:
   [[nodiscard]] static std::string name() { return "StepCmd"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<StepCmd>(*this);
+  }
 };
 
 /**
@@ -433,6 +490,10 @@ public:
   [[nodiscard]] static std::string name() { return "BinaryInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<BinaryInfo>(*this);
+  }
 };
 
 /**
@@ -465,6 +526,10 @@ public:
   [[nodiscard]] static std::string name() { return "BinaryCmd"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<BinaryCmd>(*this);
+  }
 };
 
 /**
@@ -503,6 +568,10 @@ public:
   [[nodiscard]] static std::string name() { return "NormalizedInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<NormalizedInfo>(*this);
+  }
 };
 
 /**
@@ -550,6 +619,10 @@ public:
   [[nodiscard]] static std::string name() { return "NormalizedCmd"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<NormalizedCmd>(*this);
+  }
 };
 
 /**
@@ -587,6 +660,10 @@ public:
   [[nodiscard]] static std::string name() { return "ScaledInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<ScaledInfo>(*this);
+  }
 };
 
 /**
@@ -633,6 +710,10 @@ public:
   [[nodiscard]] static std::string name() { return "ScaledCmd"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<ScaledCmd>(*this);
+  }
 };
 
 /**
@@ -670,6 +751,10 @@ public:
   [[nodiscard]] static std::string name() { return "ShortInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<ShortInfo>(*this);
+  }
 };
 
 /**
@@ -715,6 +800,10 @@ public:
   [[nodiscard]] static std::string name() { return "ShortCmd"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<ShortCmd>(*this);
+  }
 };
 
 /**
@@ -761,6 +850,10 @@ public:
   [[nodiscard]] static std::string name() { return "BinaryCounterInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<BinaryCounterInfo>(*this);
+  }
 };
 
 /**
@@ -807,6 +900,10 @@ public:
   [[nodiscard]] static std::string name() { return "ProtectionEventInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<ProtectionEquipmentEventInfo>(*this);
+  }
 };
 
 /**
@@ -856,6 +953,10 @@ public:
   [[nodiscard]] static std::string name() { return "ProtectionStartInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<ProtectionEquipmentStartEventsInfo>(*this);
+  }
 };
 
 /**
@@ -905,6 +1006,10 @@ public:
   [[nodiscard]] static std::string name() { return "ProtectionCircuitInfo"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<ProtectionEquipmentOutputCircuitInfo>(*this);
+  }
 };
 
 /**
@@ -950,6 +1055,10 @@ public:
   [[nodiscard]] static std::string name() { return "StatusAndChanged"; }
 
   [[nodiscard]] std::string toString() const override;
+
+  [[nodiscard]] std::shared_ptr<Information> cloneUnlocked() const override {
+    return std::make_shared<StatusWithChangeDetection>(*this);
+  }
 };
 
 };     // namespace Object

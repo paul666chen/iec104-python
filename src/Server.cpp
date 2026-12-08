@@ -32,11 +32,14 @@
 #include "Server.h"
 #include "module/ScopedGilAcquire.h"
 #include "module/ScopedGilRelease.h"
+#include "module/ThreadOwner.h"
+#include "remote/Helper.h"
 #include "remote/TransportSecurity.h"
 #include "remote/message/Batch.h"
 #include "remote/message/PointCommand.h"
 #include "remote/message/PointMessage.h"
 #include <pybind11/chrono.h>
+#include <type_traits>
 
 using namespace Remote;
 using namespace std::chrono_literals;
@@ -182,6 +185,7 @@ Server::Server(const std::string &bind_ip, const std::uint_fast16_t tcp_port,
     : ip(bind_ip), port(tcp_port), tickRate_ms(tick_rate_ms),
       selectTimeout_ms(select_timeout_ms),
       security(std::move(transport_security)),
+instanceKey(Module::nextCallbackKey()),
       connectionHistorySize(connection_history_size),
       maxOpenConnections(max_open_connections) {
   if (tickRate_ms < 50)
@@ -189,6 +193,8 @@ Server::Server(const std::string &bind_ip, const std::uint_fast16_t tcp_port,
   if (connection_history_size > 10000)
     throw std::range_error(
         "connection_history_size must be between 0 and 10000");
+  Assert_IPv4(bind_ip);
+  Assert_Port(tcp_port);
 
   // create a new slave/server instance with default connection parameters and
   // default message queue size
@@ -218,7 +224,7 @@ Server::Server(const std::string &bind_ip, const std::uint_fast16_t tcp_port,
   // param->t2 = 10; // acknowledgement interval
 
   // Function pointers for custom handler functions
-  void *key = static_cast<void *>(this);
+  void *key = instanceKey;
   CS104_Slave_setConnectionRequestHandler(
       slave, &Server::connectionRequestHandler, key);
   CS104_Slave_setConnectionAttemptHandler(
@@ -251,8 +257,36 @@ Server::Server(const std::string &bind_ip, const std::uint_fast16_t tcp_port,
 }
 
 Server::~Server() {
-  // stops and destroys the slave
-  stop();
+  // unregister first: lib60870 callbacks arriving from now on find no instance
+  {
+    std::lock_guard<std::mutex> lock(instanceMapMutex);
+    instanceMap.erase(instanceKey);
+  }
+
+  // The last reference may have been dropped by a python callback, so this
+  // can run on a lib60870 thread (listening or connection thread) or on the
+  // run thread itself. Neither may be joined from itself: CS104_Slave_stop()
+  // would self-join and then free the stack the current thread still executes
+  // on, std::thread::join() would throw. Hand such work to a neutral thread.
+  bool const onRunThread =
+      runThread && runThread->get_id() == std::this_thread::get_id();
+  bool const onCallbackThread =
+      !onRunThread &&
+      Module::ScopedThreadOwner::isCurrentThreadOwnedBy(instanceKey);
+
+  enabled.store(false);
+  if (onRunThread) {
+    // thread_run() returns right after the current task, see ownerDestroyed()
+    Module::ScopedThreadOwner::markDestroyed(this);
+    runThread->detach();
+    delete runThread;
+    runThread = nullptr;
+  } else {
+    // the run thread may be waiting for the GIL inside a python callback, so
+    // it must be joined without holding it (pybind11 destroys with the GIL)
+    Module::ScopedGilRelease const scoped("Server.destroyRunThread");
+    stopRunThread();
+  }
 
   if (security)
     security->removeEventObserver(this);
@@ -263,12 +297,30 @@ Server::~Server() {
   }
 
   {
-    std::lock_guard<std::mutex> lock(instanceMapMutex);
-    instanceMap.erase(
-        static_cast<void *>(this)); // Remove from map on destruction
+    std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+    connectionMap.clear();
+    // no further OPENED/CLOSED event is handled after this point (the
+    // instance is already unregistered), so the counters must not keep the
+    // last session's values
+    activeConnections.store(0);
+    openConnections.store(0);
   }
+  clearSelections();
 
-  CS104_Slave_destroy(slave);
+  if (onCallbackThread) {
+    // stop joins the current thread as soon as the handler returned; the tls
+    // configuration must outlive the slave, which holds a raw pointer to it
+    std::thread([slave = this->slave, security = this->security]() {
+      CS104_Slave_stop(slave);
+      CS104_Slave_destroy(slave);
+    }).detach();
+  } else {
+    // joins lib60870 threads, which may be waiting for the GIL in a callback
+    Module::ScopedGilRelease const scoped("Server.destroy");
+    CS104_Slave_stop(slave);
+    CS104_Slave_destroy(slave);
+  }
+  slave = nullptr;
 
   DEBUG_PRINT(Debug::Server, "Removed");
 }
@@ -287,11 +339,10 @@ std::string Server::getIP() const { return ip; }
 std::uint_fast16_t Server::getPort() const { return port; }
 
 void Server::setMaxOpenConnections(std::uint_fast8_t max_open_connections) {
-  uint_fast8_t const prev = maxOpenConnections.load();
-  if (prev != max_open_connections) {
-    maxOpenConnections.store(max_open_connections);
-    CS104_Slave_setMaxOpenConnections(slave, max_open_connections);
-  }
+  // lib60870 reads its limit unsynchronised from the server thread and must
+  // only be configured before start(): just store the value here. start()
+  // hands it to lib60870, connectionRequestHandler() enforces later changes.
+  maxOpenConnections.store(max_open_connections);
 }
 
 std::uint_fast8_t Server::getMaxOpenConnections() const {
@@ -307,6 +358,7 @@ void Server::start() {
 
   Module::ScopedGilRelease const scoped("Server.start");
 
+  CS104_Slave_setMaxOpenConnections(slave, maxOpenConnections.load());
   CS104_Slave_start(slave);
 
   if (!CS104_Slave_isRunning(slave)) {
@@ -414,6 +466,8 @@ void Server::scheduleTask(const std::function<void()> &task,
 }
 
 void Server::thread_run() {
+  // lets ~Server() detect that it runs on this thread, see ownerDestroyed()
+  Module::ScopedThreadOwner const owner(this);
   bool const debug = DEBUG_TEST(Debug::Server);
   running.store(true);
   while (enabled.load()) {
@@ -421,15 +475,24 @@ void Server::thread_run() {
 
     {
       std::unique_lock<std::mutex> lock(runThread_mutex);
+      // predicates re-check the state under the lock: a notify_all() from
+      // stopRunThread() that fires before wait() is entered is not lost
       if (tasks.empty()) {
-        runThread_wait.wait(lock);
+        runThread_wait.wait(
+            lock, [this] { return !enabled.load() || !tasks.empty(); });
         continue;
       }
       const auto top = tasks.top();
 
       auto now = std::chrono::steady_clock::now();
       if (now >= top.schedule_time) {
-        auto delay = now - top.schedule_time;
+        // time_point::min() is the "run immediately" sentinel (delay < 0);
+        // subtracting it from now would overflow, so only measure the delay
+        // for real scheduled times.
+        auto const is_immediate =
+            top.schedule_time == std::chrono::steady_clock::time_point::min();
+        auto delay = is_immediate ? std::chrono::steady_clock::duration::zero()
+                                  : now - top.schedule_time;
         if (delay > TASK_DELAY_THRESHOLD) {
           DEBUG_PRINT_CONDITION(
               debug, Debug::Server,
@@ -443,7 +506,10 @@ void Server::thread_run() {
         task = top.function;
         tasks.pop();
       } else {
-        runThread_wait.wait_until(lock, top.schedule_time);
+        runThread_wait.wait_until(lock, top.schedule_time, [this, &top] {
+          return !enabled.load() ||
+                 tasks.top().schedule_time < top.schedule_time;
+        });
         continue;
       }
     }
@@ -453,6 +519,12 @@ void Server::thread_run() {
     } catch (const std::exception &e) {
       std::cerr << "[c104.Server] loop] Task aborted: " << e.what()
                 << std::endl;
+    }
+
+    if (owner.ownerDestroyed()) {
+      // the task dropped the last reference to this server: ~Server()
+      // detached this thread, the object is gone, leave without touching it
+      return;
     }
   }
   {
@@ -468,6 +540,20 @@ void Server::thread_run() {
   running.store(false);
 }
 
+void Server::stopRunThread() {
+  // enabled is already false: pass through the mutex so that the run thread is
+  // either before its predicate check or blocked in wait(), then wake it.
+  // Notify unconditionally, running may not be set yet by a fresh thread.
+  { std::lock_guard<std::mutex> const lock(runThread_mutex); }
+  runThread_wait.notify_all();
+
+  if (runThread) {
+    runThread->join();
+    delete runThread;
+    runThread = nullptr;
+  }
+}
+
 void Server::stop() {
   Module::ScopedGilRelease const scoped("Server.stop");
   bool expected = true;
@@ -476,21 +562,13 @@ void Server::stop() {
     return;
   }
 
-  if (running.load()) {
-    runThread_wait.notify_all();
-  }
-
-  if (runThread) {
-    runThread->join();
-    delete runThread;
-    runThread = nullptr;
-  }
+  stopRunThread();
 
   CS104_Slave_stop(slave);
 
   {
     std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
-    for (const auto &entry : connectionRecords) {
+for (const auto &entry : connectionRecords) {
       entry.second->close(
           ServerConnectionCloseReason::SERVER_STOPPED,
           static_cast<int>(PEER_CONNECTION_CLOSE_SERVER_STOPPED),
@@ -501,13 +579,18 @@ void Server::stop() {
     connectionMap.clear();
     pendingTlsSessions.clear();
   }
+  // CS104_Slave_stop() above terminated every connection thread, so the
+  // counters are reset together with the state they describe
   activeConnections.store(0);
   openConnections.store(0);
+  clearSelections();
 
   DEBUG_PRINT(Debug::Server, "stop] Stopped");
 }
 
-bool Server::isRunning() { return enabled && CS104_Slave_isRunning(slave); }
+bool Server::isRunning() const {
+  return enabled && CS104_Slave_isRunning(slave);
+}
 
 bool Server::hasStations() const {
   std::lock_guard<Module::GilAwareMutex> const lock(station_mutex);
@@ -522,12 +605,27 @@ bool Server::isExistingConnection(IMasterConnection connection) {
   return it != connectionMap.end();
 }
 
-bool Server::hasOpenConnections() const {
-  return CS104_Slave_getOpenConnections(slave) > 0;
+std::optional<std::uint64_t>
+Server::getConnectionId(IMasterConnection connection) const {
+  std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+
+  auto it = connectionMap.find(connection);
+  if (it == connectionMap.end()) {
+    return std::nullopt;
+  }
+  return it->second.id;
 }
 
+// SECURITY: both open-connection getters read the event-maintained counter and
+// must never call CS104_Slave_getOpenConnections(). That function takes
+// lib60870's openConnectionsLock, which the listening thread holds while a new
+// peer completes its TLS handshake. A silent TCP peer would block a
+// GIL-holding caller for the whole handshake, and a call from on_event (which
+// already runs under that lock) would self-deadlock.
+bool Server::hasOpenConnections() const { return openConnections.load() > 0; }
+
 std::uint_fast8_t Server::getOpenConnectionCount() const {
-  return CS104_Slave_getOpenConnections(slave);
+  return openConnections.load();
 }
 
 bool Server::hasActiveConnections() const {
@@ -718,18 +816,15 @@ bool Server::removeStation(std::uint_fast16_t commonAddress) {
 
   size_t originalSize = stations.size();
 
-  stations.erase(
-      std::remove_if(
-          stations.begin(), stations.end(),
-          [commonAddress](const std::shared_ptr<Object::Station> &station) {
-            // Check if the current DataPoint matches the provided address
-            if (station->getCommonAddress() == commonAddress) {
-              station->detach();
-              return true;
-            }
-            return false;
-          }),
-      stations.end());
+  std::erase_if(stations, [commonAddress](
+                              const std::shared_ptr<Object::Station> &station) {
+    // Check if the current DataPoint matches the provided address
+    if (station->getCommonAddress() == commonAddress) {
+      station->detach();
+      return true;
+    }
+    return false;
+  });
 
   return (stations.size() < originalSize); // Success if the size decreased
 }
@@ -737,53 +832,58 @@ bool Server::removeStation(std::uint_fast16_t commonAddress) {
 void Server::cleanupSelections() {
   auto now = std::chrono::steady_clock::now();
   std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
-  selectionVector.erase(
-      std::remove_if(selectionVector.begin(), selectionVector.end(),
-                     [this, now](const Selection &s) {
-                       if ((now - s.created) < selectTimeout_ms) {
-                         return false;
-                       } else {
-                         unselect(s);
-                         return true;
-                       }
-                     }),
-      selectionVector.end());
+  std::erase_if(selectionVector, [this, now](const Selection &s) {
+    if ((now - s.created) < selectTimeout_ms) {
+      return false;
+    } else {
+      unselect(s);
+      return true;
+    }
+  });
 }
 
-void Server::dropConnectionSelections(IMasterConnection connection) {
+void Server::dropConnectionSelections(const std::uint64_t connectionId) {
   std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
-  selectionVector.erase(std::remove_if(selectionVector.begin(),
-                                       selectionVector.end(),
-                                       [this, connection](const Selection &s) {
-                                         // do not call unselect here, because
-                                         // it is called on connection loss
-                                         return s.connection == connection;
-                                       }),
-                        selectionVector.end());
+  std::erase_if(selectionVector, [connectionId](const Selection &s) {
+    if (s.connectionId != connectionId) {
+      return false;
+    }
+    // no unselect: the connection is gone,
+    // nobody is left to receive the
+    // activation termination
+    CS101_ASDU_destroy(s.asdu);
+    return true;
+  });
+}
+
+void Server::clearSelections() {
+  std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
+  for (const auto &s : selectionVector) {
+    CS101_ASDU_destroy(s.asdu);
+  }
+  selectionVector.clear();
 }
 
 void Server::cleanupSelection(uint16_t ca, uint32_t ioa) {
   std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
-  selectionVector.erase(std::remove_if(selectionVector.begin(),
-                                       selectionVector.end(),
-                                       [this, ca, ioa](const Selection &s) {
-                                         if (s.ca == ca && s.ioa == ioa) {
-                                           unselect(s);
-                                           return true;
-                                         } else {
-                                           return false;
-                                         }
-                                       }),
-                        selectionVector.end());
+  std::erase_if(selectionVector, [this, ca, ioa](const Selection &s) {
+    if (s.ca == ca && s.ioa == ioa) {
+      unselect(s);
+      return true;
+    } else {
+      return false;
+    }
+  });
 }
 
 std::optional<uint8_t> Server::getSelector(const uint16_t ca,
                                            const uint32_t ioa) {
   auto now = std::chrono::steady_clock::now();
   std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
-  auto it = std::find_if(
-      selectionVector.begin(), selectionVector.end(),
-      [ca, ioa](const Selection &s) { return s.ca == ca && s.ioa == ioa; });
+  auto it =
+      std::ranges::find_if(selectionVector, [ca, ioa](const Selection &s) {
+        return s.ca == ca && s.ioa == ioa;
+      });
 
   // selection NOT found
   if (it != selectionVector.end() && (now - it->created) < selectTimeout_ms) {
@@ -792,8 +892,9 @@ std::optional<uint8_t> Server::getSelector(const uint16_t ca,
   return std::nullopt;
 }
 
-bool Server::select(IMasterConnection connection,
-                    std::shared_ptr<Remote::Message::IncomingMessage> message) {
+bool Server::select(
+    IMasterConnection connection,
+    const std::shared_ptr<Remote::Message::IncomingMessage> &message) {
   const auto type = message->getType();
   if (type < C_SC_NA_1 || C_BO_NA_1 == type || C_SE_TC_1 < type) {
     throw std::invalid_argument(
@@ -803,26 +904,50 @@ bool Server::select(IMasterConnection connection,
   const uint8_t oa = message->getOriginatorAddress();
   const uint16_t ca = message->getCommonAddress();
   const uint32_t ioa = message->getIOA();
+
+  // resolve the stable id before locking selection_mutex (lock order:
+  // connection_mutex is never taken while selection_mutex is held)
+  const auto connectionId = getConnectionId(connection);
+  if (!connectionId.has_value()) {
+    DEBUG_PRINT(Debug::Server, "select] Unknown connection, rejected");
+    return false;
+  }
   auto now = std::chrono::steady_clock::now();
 
   std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
-  auto it = std::find_if(
-      selectionVector.begin(), selectionVector.end(),
-      [ca, ioa](const Selection &s) { return s.ca == ca && s.ioa == ioa; });
+  auto it =
+      std::ranges::find_if(selectionVector, [ca, ioa](const Selection &s) {
+        return s.ca == ca && s.ioa == ioa;
+      });
 
   // selection NOT found
   if (it == selectionVector.end()) {
-    CS101_ASDU cp = CS101_ASDU_clone(message->getAsdu(), nullptr);
-    selectionVector.emplace_back<Selection>({cp, oa, ca, ioa, connection, now});
+    CS101_ASDU cp = Remote::cloneAsdu(message->getAsdu(), appLayerParameters);
+    selectionVector.emplace_back<Selection>(
+        {cp, oa, ca, ioa, connection, connectionId.value(), now});
+    return true;
   }
+
   // selection found
-  else {
-    if ((it->connection != connection) &&
-        (now - it->created) < selectTimeout_ms) {
-      return false;
-    }
-    it->created = now;
+  const bool owner = (it->connectionId == connectionId.value());
+  const bool expired = (now - it->created) >= selectTimeout_ms;
+  if (!owner && !expired) {
+    return false;
   }
+
+  if (owner) {
+    // the same master re-selects: supersede silently
+    CS101_ASDU_destroy(it->asdu);
+  } else {
+    // expired selection of another master: terminate it (as the periodic
+    // cleanup would have done) and transfer the ownership completely
+    unselect(*it);
+  }
+  it->asdu = Remote::cloneAsdu(message->getAsdu(), appLayerParameters);
+  it->oa = oa;
+  it->connection = connection;
+  it->connectionId = connectionId.value();
+  it->created = now;
 
   return true;
 }
@@ -831,14 +956,55 @@ void Server::unselect(const Selection &selection) {
   std::weak_ptr<Server> weakSelf =
       shared_from_this(); // Weak reference to `this`
 
-  scheduleTask([weakSelf, selection]() {
+  // the task owns the cloned asdu, so it is freed even if the task is dropped
+  // because the server stopped before it ran
+  std::shared_ptr<std::remove_pointer_t<CS101_ASDU>> const asdu(
+      selection.asdu, [](CS101_ASDU a) { CS101_ASDU_destroy(a); });
+  IMasterConnection const connection = selection.connection;
+  std::uint64_t const connectionId = selection.connectionId;
+
+  scheduleTask([weakSelf, asdu, connection, connectionId]() {
     auto self = weakSelf.lock();
-    if (self) {
-      // Prevent running if `this` was destroyed
-      self->sendActivationTermination(selection.connection, selection.asdu);
-    }
-    CS101_ASDU_destroy(selection.asdu);
+    if (!self)
+      return; // Prevent running if `this` was destroyed
+
+    // only the peer that selected may receive the termination, not a new
+    // peer that lib60870 handed the same connection object to
+    self->sendActivationTermination(connection, asdu.get(), connectionId);
   });
+}
+
+bool Server::cancelSelection(
+    IMasterConnection connection,
+    const std::shared_ptr<Remote::Message::IncomingMessage> &message) {
+  const uint16_t ca = message->getCommonAddress();
+  const uint32_t ioa = message->getIOA();
+
+  // see select(): resolve the id before locking selection_mutex (lock order:
+  // connection_mutex is never taken while selection_mutex is held)
+  const auto connectionId = getConnectionId(connection);
+  auto now = std::chrono::steady_clock::now();
+
+  std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
+  auto it =
+      std::ranges::find_if(selectionVector, [ca, ioa](const Selection &s) {
+        return s.ca == ca && s.ioa == ioa;
+      });
+
+  // only the requester's own, still valid selection may be cancelled; a
+  // missing, foreign, unknown or expired selection is left untouched
+  if (it == selectionVector.end() || !connectionId.has_value() ||
+      it->connectionId != connectionId.value() ||
+      (now - it->created) >= selectTimeout_ms) {
+    return false;
+  }
+
+  // the cloned asdu belongs to the selection and is freed with it; no
+  // unselect(): a termination would announce an execution that never happens,
+  // the caller's DEACT_CON already reports the cancellation
+  CS101_ASDU_destroy(it->asdu);
+  selectionVector.erase(it);
+  return true;
 }
 
 CommandResponseState
@@ -850,15 +1016,19 @@ Server::execute(IMasterConnection connection,
   const uint32_t ioa = message->getIOA();
 
   if (SELECT_AND_EXECUTE_COMMAND == point->getCommandMode()) {
+    // see select(): resolve the id before locking selection_mutex
+    const auto connectionId = getConnectionId(connection);
     auto now = std::chrono::steady_clock::now();
 
     std::lock_guard<Module::GilAwareMutex> const lock(selection_mutex);
-    auto it = std::find_if(
-        selectionVector.begin(), selectionVector.end(),
-        [ca, ioa](const Selection &s) { return s.ca == ca && s.ioa == ioa; });
+    auto it =
+        std::ranges::find_if(selectionVector, [ca, ioa](const Selection &s) {
+          return s.ca == ca && s.ioa == ioa;
+        });
 
-    // selection NOT found
-    selected = (it != selectionVector.end() && (it->connection == connection) &&
+    // selection must exist, be owned by this very connection and be valid
+    selected = (it != selectionVector.end() && connectionId.has_value() &&
+                (it->connectionId == connectionId.value()) &&
                 (now - it->created) < selectTimeout_ms);
     if (!selected) {
       std::cerr << "[c104.Server] Cannot execute command on point in "
@@ -888,30 +1058,42 @@ Server::execute(IMasterConnection connection,
   return res;
 }
 
-CS104_APCIParameters Server::getParameters() const {
-  return CS104_Slave_getConnectionParameters(slave);
+std::shared_ptr<ProtocolParameters> Server::getParameters() const {
+  // the view holds a strong reference, so capturing `this` is safe
+  return std::make_shared<ProtocolParameters>(
+      CS104_Slave_getConnectionParameters(slave), shared_from_this(),
+      [this]() { return isRunning(); },
+      "while the server is running, call Server.stop() first");
 }
 
 void Server::setOnReceiveRawCallback(py::object &callable) {
   py_onReceiveRaw.reset(callable);
 }
 
-void Server::onReceiveRaw(unsigned char *msg, unsigned char msgSize) {
+void Server::onReceiveRaw(unsigned char *msg, int msgSize) {
+  if (msgSize <= 0 || !msg) {
+    return;
+  }
   if (py_onReceiveRaw.is_set()) {
+    auto token = acquireNotificationToken("on_receive_raw");
+    if (!token) {
+      return; // dropped, the callback cannot keep up with the frame rate
+    }
     // create a copy
-    auto cp = std::shared_ptr<char[]>(new char[msgSize]);
-    memcpy(cp.get(), msg, msgSize);
+    const auto size = static_cast<std::size_t>(msgSize);
+    auto cp = std::shared_ptr<char[]>(new char[size]);
+    memcpy(cp.get(), msg, size);
 
     std::weak_ptr<Server> weakSelf =
         shared_from_this(); // Weak reference to Server
-    scheduleTask([weakSelf, cp, msgSize]() {
+    scheduleTask([weakSelf, cp, size, token]() {
       auto self = weakSelf.lock();
       if (!self)
         return; // Prevent running if `this` was destroyed
 
       DEBUG_PRINT(Debug::Server, "CALLBACK on_receive_raw");
       Module::ScopedGilAcquire const scoped("Server.on_receive_raw");
-      self->py_onReceiveRaw.call(self, py::bytes(cp.get(), msgSize));
+      self->py_onReceiveRaw.call(self, py::bytes(cp.get(), size));
     });
   }
 }
@@ -920,22 +1102,30 @@ void Server::setOnSendRawCallback(py::object &callable) {
   py_onSendRaw.reset(callable);
 }
 
-void Server::onSendRaw(unsigned char *msg, unsigned char msgSize) {
+void Server::onSendRaw(unsigned char *msg, int msgSize) {
+  if (msgSize <= 0 || !msg) {
+    return;
+  }
   if (py_onSendRaw.is_set()) {
+    auto token = acquireNotificationToken("on_send_raw");
+    if (!token) {
+      return; // dropped, the callback cannot keep up with the frame rate
+    }
     // create a copy
-    auto cp = std::shared_ptr<char[]>(new char[msgSize]);
-    memcpy(cp.get(), msg, msgSize);
+    const auto size = static_cast<std::size_t>(msgSize);
+    auto cp = std::shared_ptr<char[]>(new char[size]);
+    memcpy(cp.get(), msg, size);
 
     std::weak_ptr<Server> weakSelf =
         shared_from_this(); // Weak reference to Server
-    scheduleTask([weakSelf, cp, msgSize]() {
+    scheduleTask([weakSelf, cp, size, token]() {
       auto self = weakSelf.lock();
       if (!self)
         return; // Prevent running if `this` was destroyed
 
       DEBUG_PRINT(Debug::Server, "CALLBACK on_send_raw");
       Module::ScopedGilAcquire const scoped("Server.on_send_raw");
-      self->py_onSendRaw.call(self, py::bytes(cp.get(), msgSize));
+      self->py_onSendRaw.call(self, py::bytes(cp.get(), size));
     });
   }
 }
@@ -975,19 +1165,19 @@ Server::onClockSync(const std::string _ip,
       return RESPONSE_STATE_FAILURE;
     }
 
-    PyObject *pydate = PyDateTime_FromDateAndTime(
+    // take ownership of the new reference, otherwise each clock sync leaks it
+    auto pydate = py::reinterpret_steal<py::object>(PyDateTime_FromDateAndTime(
         localtime.tm_year + 1900, localtime.tm_mon + 1, localtime.tm_mday,
-        localtime.tm_hour, localtime.tm_min, localtime.tm_sec, us.count());
-
-    if (py_onClockSync.call(shared_from_this(), _ip, py::handle(pydate))) {
-      try {
-        return py_onClockSync.getResult();
-      } catch (const std::exception &e) {
-        DEBUG_PRINT(Debug::Server, "on_clock_sync] Invalid callback result: " +
-                                       std::string(e.what()));
-        return RESPONSE_STATE_FAILURE;
-      }
+        localtime.tm_hour, localtime.tm_min, localtime.tm_sec, us.count()));
+    if (!pydate) {
+      PyErr_Clear();
+      return RESPONSE_STATE_FAILURE;
     }
+
+    // fail closed: a raising handler or an invalid return value rejects the
+    // clock sync, the handler itself stays registered
+    return py_onClockSync.call(shared_from_this(), _ip, pydate)
+        .value_or(RESPONSE_STATE_FAILURE);
   }
 
   return RESPONSE_STATE_SUCCESS;
@@ -1047,9 +1237,14 @@ void Server::onUnexpectedMessage(
   CS101_ASDU_destroy(cp);
 
   if (py_onUnexpectedMessage.is_set()) {
+    auto token = acquireNotificationToken("on_unexpected_message");
+    if (!token) {
+      return; // dropped, the callback cannot keep up with the frame rate
+    }
     std::weak_ptr<Server> weakSelf =
         shared_from_this(); // Weak reference to Server
-    scheduleTask([weakSelf, message, cause]() {
+    // snapshot: the task runs on another thread than the message handler
+    scheduleTask([weakSelf, message = message->snapshot(), cause, token]() {
       auto self = weakSelf.lock();
       if (!self)
         return; // Prevent running if `this` was destroyed
@@ -1072,9 +1267,22 @@ void Server::setOnConnectionStateChangeCallback(py::object &callable) {
 std::uint_fast16_t Server::getTickRate_ms() const { return tickRate_ms; }
 
 bool Server::connectionRequestHandler(void *parameter, const char *ipAddress) {
+  // ~Server() must not join this thread, see Module::ScopedThreadOwner.
+  // Keyed by parameter and declared before instance, so the marker is
+  // still active when the shared_ptr is released at the end of scope.
+  Module::ScopedThreadOwner const owner(parameter);
   const auto instance = getInstance(parameter);
   if (!instance) {
     DEBUG_PRINT(Debug::Server, "Reject connection request in shutdown");
+    return false;
+  }
+
+  // max_connections may have been lowered while running, see
+  // setMaxOpenConnections()
+  const auto maxOpen = instance->maxOpenConnections.load();
+  if (maxOpen > 0 &&
+      CS104_Slave_getOpenConnections(instance->slave) >= maxOpen) {
+    DEBUG_PRINT(Debug::Server, "Reject connection request: max_connections");
     return false;
   }
 
@@ -1082,15 +1290,9 @@ bool Server::connectionRequestHandler(void *parameter, const char *ipAddress) {
     DEBUG_PRINT(Debug::Server, "CALLBACK on_connect");
     Module::ScopedGilAcquire const scoped("Server.on_connect");
     std::string const ip(ipAddress);
-    if (instance->py_onConnect.call(instance, ip)) {
-      try {
-        return instance->py_onConnect.getResult();
-      } catch (const std::exception &e) {
-        DEBUG_PRINT(Debug::Server, "on_connect] Invalid callback result: " +
-                                       std::string(e.what()));
-        return false;
-      }
-    }
+    // fail closed: a raising handler or an invalid return value rejects the
+    // connection, the handler itself stays registered
+    return instance->py_onConnect.call(instance, ip).value_or(false);
   }
 
   return true;
@@ -1123,11 +1325,15 @@ void Server::connectionEventHandler(void *parameter,
                                     IMasterConnection connection,
                                     CS104_PeerConnectionEvent event) {
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
 
+  // ~Server() must not join this thread, see Module::ScopedThreadOwner.
+  // Keyed by parameter and declared before instance, so the marker is
+  // still active when the shared_ptr is released at the end of scope.
+  Module::ScopedThreadOwner const owner(parameter);
   const auto instance = getInstance(parameter);
   if (!instance) {
     DEBUG_PRINT(Debug::Server, "Ignore connection event " +
@@ -1144,6 +1350,9 @@ void Server::connectionEventHandler(void *parameter,
   std::shared_ptr<ServerConnection> lifecycleRecord;
   std::optional<ServerConnectionState> lifecycleState;
 
+  // id of a connection that ended with this event, its selections are
+  // dropped below, outside of connection_mutex (lock order, see select())
+  std::optional<std::uint64_t> closedId;
   {
     std::lock_guard<Module::GilAwareMutex> const lock(
         instance->connection_mutex);
@@ -1152,10 +1361,21 @@ void Server::connectionEventHandler(void *parameter,
       // set as invalid receiver
       auto it = instance->connectionMap.find(connection);
       if (it == instance->connectionMap.end()) {
-        instance->connectionMap[connection] = false;
-      } else if (it->second) {
-        it->second = false;
-        instance->activeConnections--;
+        instance->connectionMap.emplace(
+            connection, PeerConnectionState{.id = ++instance->lastConnectionId,
+                                            .active = false});
+        ++instance->openConnections;
+      } else {
+        // lib60870 reused the connection object for a new peer without a
+        // CLOSED event for the old one: new identity, old selections end.
+        // The old peer is replaced by the new one, so the open count stays
+        // the same.
+        if (it->second.active) {
+          --instance->activeConnections;
+        }
+        closedId = it->second.id;
+        it->second = PeerConnectionState{.id = ++instance->lastConnectionId,
+                                         .active = false};
       }
 
       auto recordIt = instance->connectionRecords.find(connection);
@@ -1183,13 +1403,19 @@ void Server::connectionEventHandler(void *parameter,
       // set as invalid receiver
       auto it = instance->connectionMap.find(connection);
       if (it != instance->connectionMap.end()) {
-        if (it->second) {
-          instance->activeConnections--;
+        if (it->second.active) {
+          --instance->activeConnections;
         }
+        closedId = it->second.id;
         instance->connectionMap.erase(it);
+        // guarded: a CLOSED event without a matching OPENED entry must not
+        // wrap the unsigned counter. All mutation happens under
+        // connection_mutex, so the check-then-decrement is race free.
+        if (instance->openConnections.load() > 0) {
+          --instance->openConnections;
+        }
       }
-
-      auto recordIt = instance->connectionRecords.find(connection);
+auto recordIt = instance->connectionRecords.find(connection);
       if (recordIt != instance->connectionRecords.end()) {
         lifecycleRecord = recordIt->second;
         const auto reason = IMasterConnection_getCloseReason(connection);
@@ -1202,25 +1428,19 @@ void Server::connectionEventHandler(void *parameter,
       }
       // remove selections
 
-      std::weak_ptr<Server> weakSelf = instance; // Weak reference to Server
-      instance->scheduleTask([weakSelf, connection]() {
-        auto self = weakSelf.lock();
-        if (!self)
-          return; // Prevent running if `this` was destroyed
-
-        self->dropConnectionSelections(connection);
-      });
     } else if (event == CS104_CON_EVENT_ACTIVATED) {
       // set as valid receiver
-      auto it = instance->connectionMap.find(connection);
-      if (it == instance->connectionMap.end()) {
-        instance->connectionMap[connection] = true;
-        instance->activeConnections++;
+      if (auto it = instance->connectionMap.find(connection);
+          it == instance->connectionMap.end()) {
+        instance->connectionMap.emplace(
+            connection, PeerConnectionState{.id = ++instance->lastConnectionId,
+                                            .active = true});
+        ++instance->activeConnections;
       } else {
-        if (!it->second) {
-          instance->activeConnections++;
+        if (!it->second.active) {
+          ++instance->activeConnections;
         }
-        it->second = true;
+        it->second.active = true;
       }
 
       auto recordIt = instance->connectionRecords.find(connection);
@@ -1235,10 +1455,12 @@ void Server::connectionEventHandler(void *parameter,
       // set as invalid receiver
       auto it = instance->connectionMap.find(connection);
       if (it == instance->connectionMap.end()) {
-        instance->connectionMap[connection] = false;
-      } else if (it->second) {
-        instance->activeConnections--;
-        it->second = false;
+        instance->connectionMap.emplace(
+            connection, PeerConnectionState{.id = ++instance->lastConnectionId,
+                                            .active = false});
+      } else if (it->second.active) {
+        --instance->activeConnections;
+        it->second.active = false;
       }
       auto recordIt = instance->connectionRecords.find(connection);
       if (recordIt != instance->connectionRecords.end() &&
@@ -1250,11 +1472,17 @@ void Server::connectionEventHandler(void *parameter,
     }
   }
 
-  if (lifecycleRecord && lifecycleState)
+if (lifecycleRecord && lifecycleState)
     instance->notifyConnectionState(lifecycleRecord, *lifecycleState);
+  if (closedId.has_value()) {
+    // synchronously: a new peer may receive the same connection object right
+    // after this event and must not inherit a selection
+    instance->dropConnectionSelections(closedId.value());
+  }
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
+    const std::chrono::steady_clock::time_point end =
+        std::chrono::steady_clock::now();
     DEBUG_PRINT_CONDITION(true, Debug::Server,
                           "connection_event_handler] Connection " +
                               PeerConnectionEvent_toString(event) + " by " +
@@ -1265,7 +1493,9 @@ void Server::connectionEventHandler(void *parameter,
 
 bool Server::transmit(std::shared_ptr<Object::DataPoint> point,
                       const CS101_CauseOfTransmission cause,
-                      const uint_fast8_t originator) {
+                      const uint_fast8_t originator,
+                      IMasterConnection connection,
+                      const std::optional<std::uint64_t> connectionId) {
   auto type = point->getType();
 
   // report monitoring point
@@ -1273,7 +1503,7 @@ bool Server::transmit(std::shared_ptr<Object::DataPoint> point,
     auto message = Message::PointMessage::create(std::move(point));
     message->setCauseOfTransmission(cause);
     message->setOriginatorAddress(originator);
-    return send(std::move(message));
+    return send(std::move(message), connection, connectionId);
   }
 
   // lazy confirm previous control command
@@ -1281,21 +1511,22 @@ bool Server::transmit(std::shared_ptr<Object::DataPoint> point,
     auto message = Message::PointCommand::create(std::move(point));
     message->setCauseOfTransmission(cause);
     message->setOriginatorAddress(originator);
-    return send(std::move(message));
+    return send(std::move(message), connection, connectionId);
   }
 
   throw std::invalid_argument("Invalid point type");
 }
 
 bool Server::send(std::shared_ptr<Remote::Message::OutgoingMessage> message,
-                  IMasterConnection connection) {
+                  IMasterConnection connection,
+                  const std::optional<std::uint64_t> connectionId) {
   if (!enabled.load() || !hasActiveConnections())
     return false;
 
   Module::ScopedGilRelease const scoped("Server.send");
 
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
@@ -1309,19 +1540,25 @@ bool Server::send(std::shared_ptr<Remote::Message::OutgoingMessage> message,
   CS101_ASDU_addInformationObject(asdu, message->getInformationObject());
 
   // @todo high vs low priority messages
+  bool sent = true;
   if (!connection || CS101_COT_PERIODIC == message->getCauseOfTransmission() ||
       CS101_COT_SPONTANEOUS == message->getCauseOfTransmission())
     // low priority
     CS104_Slave_enqueueASDU(slave, asdu);
   else {
-    // high priority
-    IMasterConnection_sendASDU(connection, asdu);
+    // high priority, only to the given connection: verified under
+    // connection_mutex, so a closed or recycled connection is skipped
+    sent = sendToConnection(connection, connectionId, asdu);
   }
 
   CS101_ASDU_destroy(asdu);
+  if (!sent) {
+    return false;
+  }
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
+    const std::chrono::steady_clock::time_point end =
+        std::chrono::steady_clock::now();
     DEBUG_PRINT_CONDITION(true, Debug::Server,
                           "send] Send " +
                               std::string(TypeID_toString(message->getType())) +
@@ -1335,14 +1572,14 @@ bool Server::send(std::shared_ptr<Remote::Message::OutgoingMessage> message,
 }
 
 bool Server::sendBatch(std::shared_ptr<Remote::Message::Batch> batch,
-                       IMasterConnection connection) {
+                       IMasterConnection connection) const {
   if (!enabled.load() || !hasActiveConnections())
     return false;
 
   Module::ScopedGilRelease const scoped("Server.sendBatch");
 
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
@@ -1426,7 +1663,8 @@ bool Server::sendBatch(std::shared_ptr<Remote::Message::Batch> batch,
   CS101_ASDU_destroy(asdu);
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
+    const std::chrono::steady_clock::time_point end =
+        std::chrono::steady_clock::now();
     DEBUG_PRINT_CONDITION(true, Debug::Server,
                           "send] Send Batch " +
                               std::string(TypeID_toString(batch->getType())) +
@@ -1441,58 +1679,95 @@ bool Server::sendBatch(std::shared_ptr<Remote::Message::Batch> batch,
 
 void Server::sendActivationConfirmation(IMasterConnection connection,
                                         CS101_ASDU asdu, bool negative) {
-  if (!isExistingConnection(connection))
-    return;
-
   // manipulate copy instead of original asdu
   CS101_ASDU cp = CS101_ASDU_clone(asdu, nullptr);
   CS101_ASDU_setCOT(cp, CS101_COT_ACTIVATION_CON);
   CS101_ASDU_setNegative(cp, negative);
 
-  if (isGlobalCommonAddress(CS101_ASDU_getCA(asdu))) {
-    DEBUG_PRINT(Debug::Server, "send_activation_confirmation] to all MTUs");
-    std::lock_guard<Module::GilAwareMutex> const st_lock(station_mutex);
-    for (auto &s : stations) {
-      CS101_ASDU_setCA(cp, s->getCommonAddress());
-      IMasterConnection_sendASDU(connection, cp);
-    }
-  } else {
+  if (!sendToConnection(connection, std::nullopt, cp)) {
     DEBUG_PRINT(Debug::Server,
-                "send_activation_confirmation] to requesting MTU");
-    IMasterConnection_sendASDU(connection, cp);
+                "send_activation_confirmation] Connection not found, skip");
   }
   CS101_ASDU_destroy(cp);
 }
 
-void Server::sendActivationTermination(IMasterConnection connection,
-                                       CS101_ASDU asdu) {
-  if (!isExistingConnection(connection))
-    return;
+void Server::sendDeactivationConfirmation(IMasterConnection connection,
+                                          CS101_ASDU asdu, bool negative) {
+  // manipulate copy instead of original asdu
+  CS101_ASDU cp = CS101_ASDU_clone(asdu, nullptr);
+  CS101_ASDU_setCOT(cp, CS101_COT_DEACTIVATION_CON);
+  CS101_ASDU_setNegative(cp, negative);
 
+  if (!sendToConnection(connection, std::nullopt, cp)) {
+    DEBUG_PRINT(Debug::Server,
+                "send_deactivation_confirmation] Connection not found, skip");
+  }
+  CS101_ASDU_destroy(cp);
+}
+
+void Server::sendActivationTermination(
+    IMasterConnection connection, CS101_ASDU asdu,
+    const std::optional<std::uint64_t> connectionId) {
   // manipulate copy instead of original asdu
   CS101_ASDU cp = CS101_ASDU_clone(asdu, nullptr);
   CS101_ASDU_setCOT(cp, CS101_COT_ACTIVATION_TERMINATION);
 
-  if (isGlobalCommonAddress(CS101_ASDU_getCA(asdu))) {
-
-    std::lock_guard<Module::GilAwareMutex> const st_lock(station_mutex);
-    for (auto &s : stations) {
-      CS101_ASDU_setCA(cp, s->getCommonAddress());
-      IMasterConnection_sendASDU(connection, cp);
-    }
-  } else {
-    IMasterConnection_sendASDU(connection, cp);
+  if (!sendToConnection(connection, connectionId, cp)) {
+    DEBUG_PRINT(Debug::Server,
+                "send_activation_termination] Connection not found, skip");
   }
   CS101_ASDU_destroy(cp);
 }
 
-void Server::sendEndOfInitialization(const std::uint_fast16_t commonAddress,
-                                     const CS101_CauseOfInitialization cause) {
+bool Server::sendToConnection(IMasterConnection connection,
+                              const std::optional<std::uint64_t> connectionId,
+                              CS101_ASDU asdu) {
+  // collect the target common addresses first: station_mutex must not be
+  // taken while connection_mutex is held
+  const bool global = isGlobalCommonAddress(CS101_ASDU_getCA(asdu));
+  std::vector<std::uint16_t> commonAddresses;
+  if (global) {
+    for (const auto &s : getStations()) {
+      commonAddresses.push_back(s->getCommonAddress());
+    }
+  }
+
+  // verify and send under the lock, so that the connection cannot be closed
+  // and handed to a new peer in between (IMasterConnection_sendASDU only
+  // enqueues and does not block)
+  std::lock_guard<Module::GilAwareMutex> const lock(connection_mutex);
+  auto it = connectionMap.find(connection);
+  if (it == connectionMap.end()) {
+    return false;
+  }
+  if (connectionId.has_value() && it->second.id != connectionId.value()) {
+    DEBUG_PRINT(Debug::Server, "send_to_connection] Connection object was "
+                               "reused by another peer, skip");
+    return false;
+  }
+
+  if (global) {
+    DEBUG_PRINT(Debug::Server, "send_to_connection] to all MTUs (global CA)");
+    for (const auto ca : commonAddresses) {
+      CS101_ASDU_setCA(asdu, ca);
+      IMasterConnection_sendASDU(connection, asdu);
+    }
+  } else {
+    DEBUG_PRINT(Debug::Server, "send_to_connection] to requesting MTU CA=" +
+                                   std::to_string(CS101_ASDU_getCA(asdu)));
+    IMasterConnection_sendASDU(connection, asdu);
+  }
+  return true;
+}
+
+void Server::sendEndOfInitialization(
+    const std::uint_fast16_t commonAddress,
+    const CS101_CauseOfInitialization cause) const {
 
   Module::ScopedGilRelease const scoped("Server.send");
 
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
@@ -1502,17 +1777,17 @@ void Server::sendEndOfInitialization(const std::uint_fast16_t commonAddress,
   CS101_ASDU asdu =
       CS101_ASDU_create(appLayerParameters, false, CS101_COT_INITIALIZED, 0,
                         commonAddress, false, false);
-  CS101_ASDU_addInformationObject(asdu, (InformationObject)io);
+  CS101_ASDU_addInformationObject(asdu,
+                                  reinterpret_cast<InformationObject>(io));
   CS104_Slave_enqueueASDU(slave, asdu);
   CS101_ASDU_destroy(asdu);
   EndOfInitialization_destroy(io);
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
     DEBUG_PRINT_CONDITION(
         true, Debug::Server,
         "send] Send M_EI_NA_1 | COI: " + CauseOfInitialization_toString(cause) +
-            " | TOTAL " + TICTOC(begin, end));
+            " | TOTAL " + TICTOCNOW(begin));
   }
 }
 
@@ -1521,10 +1796,10 @@ void Server::sendPeriodicInventory() {
     return;
 
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
 
   // always initialize begin, as it is used for cyclic report interval
-  begin = std::chrono::steady_clock::now();
+  const std::chrono::steady_clock::time_point begin =
+      std::chrono::steady_clock::now();
 
   bool empty = true;
   IEC60870_5_TypeID type = C_TS_TA_1;
@@ -1570,9 +1845,8 @@ void Server::sendPeriodicInventory() {
   }
 
   if (!empty && debug) {
-    end = std::chrono::steady_clock::now();
     DEBUG_PRINT_CONDITION(true, Debug::Server,
-                          "auto_transmit] TOTAL " + TICTOC(begin, end));
+                          "auto_transmit] TOTAL " + TICTOCNOW(begin));
   }
 }
 
@@ -1613,6 +1887,10 @@ Server::getValidMessage(IMasterConnection connection, CS101_ASDU asdu) {
 
 void Server::rawMessageHandler(void *parameter, IMasterConnection connection,
                                uint_fast8_t *msg, int msgSize, bool sent) {
+  // ~Server() must not join this thread, see Module::ScopedThreadOwner.
+  // Keyed by parameter and declared before instance, so the marker is
+  // still active when the shared_ptr is released at the end of scope.
+  Module::ScopedThreadOwner const owner(parameter);
   const auto instance = getInstance(parameter);
   if (!instance) {
     DEBUG_PRINT(Debug::Server, "Ignore raw message in shutdown");
@@ -1638,11 +1916,15 @@ bool Server::interrogationHandler(void *parameter, IMasterConnection connection,
                                   CS101_ASDU asdu,
                                   QualifierOfInterrogation qoi) {
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
 
+  // ~Server() must not join this thread, see Module::ScopedThreadOwner.
+  // Keyed by parameter and declared before instance, so the marker is
+  // still active when the shared_ptr is released at the end of scope.
+  Module::ScopedThreadOwner const owner(parameter);
   const auto instance = getInstance(parameter);
   if (!instance) {
     DEBUG_PRINT(Debug::Server, "Reject interrogation command in shutdown");
@@ -1713,7 +1995,6 @@ bool Server::interrogationHandler(void *parameter, IMasterConnection connection,
   }
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
     char ipAddrStr[60];
     IMasterConnection_getPeerAddress(connection, ipAddrStr, 60);
 
@@ -1724,7 +2005,7 @@ bool Server::interrogationHandler(void *parameter, IMasterConnection connection,
                               std::to_string(CS101_ASDU_getOA(asdu)) +
                               " | CA " +
                               std::to_string(CS101_ASDU_getCA(asdu)) +
-                              " | TOTAL " + TICTOC(begin, end));
+                              " | TOTAL " + TICTOCNOW(begin));
   }
   return true;
 }
@@ -1733,11 +2014,15 @@ bool Server::counterInterrogationHandler(void *parameter,
                                          IMasterConnection connection,
                                          CS101_ASDU asdu, QualifierOfCIC qcc) {
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
 
+  // ~Server() must not join this thread, see Module::ScopedThreadOwner.
+  // Keyed by parameter and declared before instance, so the marker is
+  // still active when the shared_ptr is released at the end of scope.
+  Module::ScopedThreadOwner const owner(parameter);
   const auto instance = getInstance(parameter);
   if (!instance) {
     DEBUG_PRINT(Debug::Server,
@@ -1813,7 +2098,6 @@ bool Server::counterInterrogationHandler(void *parameter,
   }
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
     char ipAddrStr[60];
     IMasterConnection_getPeerAddress(connection, ipAddrStr, 60);
 
@@ -1824,7 +2108,7 @@ bool Server::counterInterrogationHandler(void *parameter,
                               std::to_string(CS101_ASDU_getOA(asdu)) +
                               " | CA " +
                               std::to_string(CS101_ASDU_getCA(asdu)) +
-                              " | TOTAL " + TICTOC(begin, end));
+                              " | TOTAL " + TICTOCNOW(begin));
   }
   return true;
 }
@@ -1832,11 +2116,15 @@ bool Server::counterInterrogationHandler(void *parameter,
 bool Server::readHandler(void *parameter, IMasterConnection connection,
                          CS101_ASDU asdu, int ioAddress) {
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
 
+  // ~Server() must not join this thread, see Module::ScopedThreadOwner.
+  // Keyed by parameter and declared before instance, so the marker is
+  // still active when the shared_ptr is released at the end of scope.
+  Module::ScopedThreadOwner const owner(parameter);
   const auto instance = getInstance(parameter);
   if (!instance) {
     DEBUG_PRINT(Debug::Server, "Reject read command in shutdown");
@@ -1864,8 +2152,10 @@ bool Server::readHandler(void *parameter, IMasterConnection connection,
           success = true;
 
           try {
+            // answer the requesting client only, not every connected peer
             instance->transmit(point, CS101_COT_REQUEST,
-                               message->getOriginatorAddress());
+                               message->getOriginatorAddress(), connection,
+                               instance->getConnectionId(connection));
           } catch (const std::exception &e) {
             std::cerr << "[c104.Server] read] Auto respond failed for "
                       << TypeID_toString(point->getType()) << " at IOA "
@@ -1892,7 +2182,6 @@ bool Server::readHandler(void *parameter, IMasterConnection connection,
   }
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
     char ipAddrStr[60];
     IMasterConnection_getPeerAddress(connection, ipAddrStr, 60);
 
@@ -1902,7 +2191,7 @@ bool Server::readHandler(void *parameter, IMasterConnection connection,
                               std::to_string(CS101_ASDU_getOA(asdu)) +
                               " | CA " +
                               std::to_string(CS101_ASDU_getCA(asdu)) +
-                              " | TOTAL " + TICTOC(begin, end));
+                              " | TOTAL " + TICTOCNOW(begin));
   }
   return true;
 }
@@ -1910,11 +2199,15 @@ bool Server::readHandler(void *parameter, IMasterConnection connection,
 bool Server::asduHandler(void *parameter, IMasterConnection connection,
                          CS101_ASDU asdu) {
   bool const debug = DEBUG_TEST(Debug::Server);
-  std::chrono::steady_clock::time_point begin, end;
+  std::chrono::steady_clock::time_point begin;
   if (debug) {
     begin = std::chrono::steady_clock::now();
   }
 
+  // ~Server() must not join this thread, see Module::ScopedThreadOwner.
+  // Keyed by parameter and declared before instance, so the marker is
+  // still active when the shared_ptr is released at the end of scope.
+  Module::ScopedThreadOwner const owner(parameter);
   const auto instance = getInstance(parameter);
   if (!instance) {
     DEBUG_PRINT(Debug::Server, "Reject asdu in shutdown");
@@ -1929,25 +2222,65 @@ bool Server::asduHandler(void *parameter, IMasterConnection connection,
 
     // new clockSyncHandler
     if (message->getType() == C_CS_NA_1) {
-      auto info = message->getInfo();
-      auto time_point = info->getRecordedAt().value_or(info->getProcessedAt());
+      // IncomingMessage rejects zero-object ASDUs, guard anyway
+      if (auto info = message->getInfo()) {
+        auto time_point =
+            info->getRecordedAt().value_or(info->getProcessedAt());
 
-      char ipAddrStr[60];
-      IMasterConnection_getPeerAddress(connection, ipAddrStr, 60);
+        char ipAddrStr[60];
+        IMasterConnection_getPeerAddress(connection, ipAddrStr, 60);
 
-      // execute python callback
-      responseState = instance->onClockSync(std::string(ipAddrStr), time_point);
+        // execute python callback
+        responseState =
+            instance->onClockSync(std::string(ipAddrStr), time_point);
 
-      DEBUG_PRINT_CONDITION(debug, Debug::Server,
-                            "clock_sync_handler] TIME " +
-                                TimePoint_toString(time_point));
+        DEBUG_PRINT_CONDITION(debug, Debug::Server,
+                              "clock_sync_handler] TIME " +
+                                  TimePoint_toString(time_point));
+      } else {
+        DEBUG_PRINT_CONDITION(debug, Debug::Server,
+                              "clock_sync_handler] Missing information");
+        responseState = RESPONSE_STATE_FAILURE;
+      }
     } else {
       if (message->getType() >= C_SC_NA_1) {
-        if (auto station = instance->getStation(message->getCommonAddress())) {
+        // only an ACTIVATION may select or execute a command
+        // a DEACTIVATION may only cancel the requester's own
+        // selection and never executes a command
+        const auto cot = message->getCauseOfTransmission();
+        if (message->isTest() || message->isNegative()) {
+          // fail closed: a flagged command carries no executable request.
+          // Commands in test mode are not supported and a negative (P/N)
+          // activation is not a request, so neither may reach select(),
+          // execute() or cancelSelection(). Rejecting here keeps every point
+          // and selection untouched; onUnexpectedMessage() below answers with
+          // a negative UNKNOWN_COT echo and no confirmation is reflected.
+          responseState = RESPONSE_STATE_NONE;
+          cause = UNKNOWN_COT;
+        } else if (cot != CS101_COT_ACTIVATION &&
+                   cot != CS101_COT_DEACTIVATION) {
+          // reflected confirmations (7, 9, 10) must never execute a command
+          responseState = RESPONSE_STATE_NONE;
+          cause = UNKNOWN_COT;
+        } else if (auto station =
+                       instance->getStation(message->getCommonAddress())) {
           if (auto point = station->getPoint(message->getIOA())) {
             if (point->getType() == message->getType()) {
 
-              if (message->isSelectCommand()) {
+              if (cot == CS101_COT_DEACTIVATION) {
+                // cancel only the requester's own matching selection
+                // the select/execute flag of the cancel request is
+                // ignored and a command is never executed by a DEACTIVATION.
+                // A point in DIRECT command mode has no selection, so the
+                // request is answered negatively. responseState stays NONE so
+                // the generic block below does not reflect a second
+                // confirmation: the DEACT_CON is the single answer.
+                const bool cancelled =
+                    instance->cancelSelection(connection, message);
+                instance->sendDeactivationConfirmation(connection, asdu,
+                                                       !cancelled);
+                responseState = RESPONSE_STATE_NONE;
+              } else if (message->isSelectCommand()) {
                 if (SELECT_AND_EXECUTE_COMMAND == point->getCommandMode()) {
                   responseState = instance->select(connection, message)
                                       ? RESPONSE_STATE_SUCCESS
@@ -1969,12 +2302,17 @@ bool Server::asduHandler(void *parameter, IMasterConnection connection,
                   if (related_ioa.has_value()) {
                     auto related_point = station->getPoint(related_ioa.value());
                     auto originator = message->getOriginatorAddress();
+                    // return the info to the commanding client only; the id
+                    // detects a connection object recycled in the meantime
+                    const auto connectionId =
+                        instance->getConnectionId(connection);
                     std::weak_ptr<Server> weakSelf =
                         instance; // Weak reference to Server
                     std::weak_ptr<Object::DataPoint> weakPoint =
                         related_point; // Weak reference to Point
                     instance->scheduleTask(
-                        [weakSelf, weakPoint, originator]() {
+                        [weakSelf, weakPoint, originator, connection,
+                         connectionId]() {
                           auto self = weakSelf.lock();
                           if (!self)
                             return; // Prevent running if `this` was destroyed
@@ -1985,9 +2323,12 @@ bool Server::asduHandler(void *parameter, IMasterConnection connection,
                                     // destroyed
 
                           try {
-                            self->transmit(related,
-                                           CS101_COT_RETURN_INFO_REMOTE,
-                                           originator);
+                            if (!connectionId.has_value()) {
+                              return; // requesting connection unknown
+                            }
+                            self->transmit(
+                                related, CS101_COT_RETURN_INFO_REMOTE,
+                                originator, connection, connectionId);
                           } catch (const std::exception &e) {
                             std::cerr
                                 << "[c104.Server] asdu_handler] Auto transmit "
@@ -2033,7 +2374,6 @@ bool Server::asduHandler(void *parameter, IMasterConnection connection,
   }
 
   if (debug) {
-    end = std::chrono::steady_clock::now();
     char ipAddrStr[60];
     IMasterConnection_getPeerAddress(connection, ipAddrStr, 60);
 
@@ -2044,7 +2384,7 @@ bool Server::asduHandler(void *parameter, IMasterConnection connection,
             " | IP " + std::string(ipAddrStr) + " | OA " +
             std::to_string(CS101_ASDU_getOA(asdu)) + " | CA " +
             std::to_string(CS101_ASDU_getCA(asdu)) + " | TOTAL " +
-            TICTOC(begin, end));
+            TICTOCNOW(begin));
   }
   return true;
 }

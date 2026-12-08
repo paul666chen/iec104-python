@@ -122,6 +122,7 @@ DataPoint::DataPoint(const std::uint_fast32_t dp_ioa,
     info = std::make_shared<DoubleCmd>(IEC60870_DOUBLE_POINT_OFF, false,
                                        CS101_QualifierOfCommand::NONE,
                                        std::nullopt, false);
+    break;
   case C_DC_TA_1:
     info = std::make_shared<DoubleCmd>(IEC60870_DOUBLE_POINT_OFF, false,
                                        CS101_QualifierOfCommand::NONE,
@@ -250,9 +251,7 @@ DataPoint::DataPoint(const std::uint_fast32_t dp_ioa,
 DataPoint::~DataPoint() { DEBUG_PRINT(Debug::Point, "Removed"); }
 
 std::shared_ptr<Station> DataPoint::getStation() {
-  if (station.expired()) {
-    return {nullptr};
-  }
+  std::lock_guard<std::mutex> const lock(station_mutex);
   return station.lock();
 }
 
@@ -333,10 +332,21 @@ std::optional<std::uint_fast8_t> DataPoint::getSelectedByOriginatorAddress() {
 
 IEC60870_5_TypeID DataPoint::getType() const { return type; }
 
-std::shared_ptr<Information> DataPoint::getInfo() const { return info; }
+std::shared_ptr<Information> DataPoint::getInfo() const {
+  std::lock_guard<std::mutex> const lock(info_mutex);
+  return info;
+}
 
 void DataPoint::setInfo(std::shared_ptr<Object::Information> new_info) {
   bool const debug = DEBUG_TEST(Debug::Point);
+
+  if (!new_info) {
+    throw std::invalid_argument("Information must not be None");
+  }
+  // store a private copy: the caller's object is never modified by the
+  // timestamp normalisation below, and assigning the same object to several
+  // points does not make them share mutable state
+  new_info = new_info->clone();
 
   switch (type) {
   case M_SP_NA_1: {
@@ -978,13 +988,18 @@ void DataPoint::setInfo(std::shared_ptr<Object::Information> new_info) {
     throw std::invalid_argument("Unsupported type " +
                                 std::string(TypeID_toString(type)));
   }
-  info = std::move(new_info);
+  {
+    std::lock_guard<std::mutex> const lock(info_mutex);
+    info.swap(new_info);
+  }
+  // new_info now holds the previous info and releases it outside the lock
 }
 
-InfoValue DataPoint::getValue() { return info->getValue(); }
+InfoValue DataPoint::getValue() { return getInfo()->getValue(); }
 
 void DataPoint::setValue(const InfoValue new_value) {
-  info->setValue(new_value);
+  auto const current = getInfo();
+  current->setValue(new_value);
   switch (type) {
   case M_SP_TB_1:
   case C_SC_TA_1:
@@ -1004,7 +1019,7 @@ void DataPoint::setValue(const InfoValue new_value) {
   case M_EP_TD_1:
   case M_EP_TE_1:
   case M_EP_TF_1:
-    info->setRecordedAt(std::chrono::system_clock::now());
+    current->setRecordedAt(std::chrono::system_clock::now());
     DEBUG_PRINT(
         Debug::Point,
         "Injecting current local timestamp into information for [c104.Type." +
@@ -1014,10 +1029,11 @@ void DataPoint::setValue(const InfoValue new_value) {
   }
 }
 
-InfoQuality DataPoint::getQuality() { return info->getQuality(); }
+InfoQuality DataPoint::getQuality() { return getInfo()->getQuality(); }
 
 void DataPoint::setQuality(const InfoQuality new_quality) {
-  info->setQuality(new_quality);
+  auto const current = getInfo();
+  current->setQuality(new_quality);
   switch (type) {
   case M_SP_TB_1:
   case C_SC_TA_1:
@@ -1037,7 +1053,7 @@ void DataPoint::setQuality(const InfoQuality new_quality) {
   case M_EP_TD_1:
   case M_EP_TE_1:
   case M_EP_TF_1:
-    info->setRecordedAt(std::chrono::system_clock::now());
+    current->setRecordedAt(std::chrono::system_clock::now());
     DEBUG_PRINT(
         Debug::Point,
         "Injecting current local timestamp into information for [c104.Type." +
@@ -1049,17 +1065,17 @@ void DataPoint::setQuality(const InfoQuality new_quality) {
 
 std::optional<std::chrono::system_clock::time_point>
 DataPoint::getRecordedAt() const {
-  return info->getRecordedAt();
+  return getInfo()->getRecordedAt();
 }
 
 std::chrono::system_clock::time_point DataPoint::getProcessedAt() const {
-  return info->getProcessedAt();
+  return getInfo()->getProcessedAt();
 }
 
 void DataPoint::setProcessedAt(
     const std::chrono::system_clock::time_point val) {
   lastSentAt.store(std::chrono::steady_clock::now());
-  info->setProcessedAt(val);
+  getInfo()->setProcessedAt(val);
 }
 
 std::uint_fast16_t DataPoint::getReportInterval_ms() const {
@@ -1100,26 +1116,49 @@ void DataPoint::setOnReceiveCallback(py::object &callable) {
 
 CommandResponseState DataPoint::onReceive(
     std::shared_ptr<Remote::Message::IncomingMessage> message) {
-  auto prev = std::move(info);
-  info = message->getInfo();
-
-  if (py_onReceive.is_set()) {
-    DEBUG_PRINT(Debug::Point, "CALLBACK on_receive at IOA " +
+  // swap under lock: concurrent readers must never observe a null info
+  auto prev = message->getInfo();
+  if (!prev) {
+    // IncomingMessage rejects zero-object ASDUs, guard anyway
+    DEBUG_PRINT(Debug::Point, "on_receive] Missing information at IOA " +
                                   std::to_string(informationObjectAddress));
-    Module::ScopedGilAcquire const scoped("Point.on_receive");
-
-    if (py_onReceive.call(shared_from_this(), prev, message)) {
-      try {
-        return py_onReceive.getResult();
-      } catch (const std::exception &e) {
-        DEBUG_PRINT(Debug::Point, "on_receive] Invalid callback result: " +
-                                      std::string(e.what()));
-        return RESPONSE_STATE_FAILURE;
-      }
-    }
+    return RESPONSE_STATE_FAILURE;
+  }
+  {
+    std::lock_guard<std::mutex> const lock(info_mutex);
+    info.swap(prev);
   }
 
-  return RESPONSE_STATE_SUCCESS;
+  if (!py_onReceive.is_set()) {
+    return RESPONSE_STATE_SUCCESS;
+  }
+
+  DEBUG_PRINT(Debug::Point, "CALLBACK on_receive at IOA " +
+                                std::to_string(informationObjectAddress));
+  CommandResponseState res = RESPONSE_STATE_FAILURE;
+  {
+    Module::ScopedGilAcquire const scoped("Point.on_receive");
+    // the handler sees the new value via point and the old one via prev;
+    // fail closed: a raising handler or an invalid return value rejects the
+    // message, the handler itself stays registered
+    // a snapshot: moving its cursor from Python must not affect the caller's
+    // iteration over the message
+    res = py_onReceive.call(shared_from_this(), prev, message->snapshot())
+              .value_or(RESPONSE_STATE_FAILURE);
+  }
+
+  if (res == RESPONSE_STATE_FAILURE) {
+    // rejected: restore the previous information, so a refused command
+    // never leaves its value behind in the point (NONE keeps the value, the
+    // handler takes over the response via transmit)
+    DEBUG_PRINT(Debug::Point, "on_receive] Rejected, restore previous "
+                              "information at IOA " +
+                                  std::to_string(informationObjectAddress));
+    std::lock_guard<std::mutex> const lock(info_mutex);
+    info.swap(prev);
+  }
+
+  return res;
 }
 
 void DataPoint::setOnBeforeReadCallback(py::object &callable) {
@@ -1244,4 +1283,7 @@ bool DataPoint::transmit(const CS101_CauseOfTransmission cause,
   return connection->transmit(shared_from_this(), cause, stage);
 }
 
-void DataPoint::detach() { station.reset(); }
+void DataPoint::detach() {
+  std::lock_guard<std::mutex> const lock(station_mutex);
+  station.reset();
+}

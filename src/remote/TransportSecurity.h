@@ -1,5 +1,5 @@
 /**
- * Copyright 2020-2025 Fraunhofer Institute for Applied Information Technology
+ * Copyright 2020-2026 Fraunhofer Institute for Applied Information Technology
  * FIT
  *
  * This file is part of iec104-python.
@@ -32,8 +32,14 @@
 #ifndef C104_REMOTE_TRANSPORTSECURITY_H
 #define C104_REMOTE_TRANSPORTSECURITY_H
 
+#include "module/Callback.h"
 #include "tls_config.h"
 #include "types.h"
+
+#include <functional>
+#include <map>
+#include <mutex>
+#include <vector>
 
 namespace Remote {
 /**
@@ -50,6 +56,14 @@ namespace Remote {
 class TransportSecurity
     : public std::enable_shared_from_this<TransportSecurity> {
 public:
+  /**
+   * @brief internal C++ observer, called before the python on_event callback
+   *
+   * A TransportSecurity instance may be shared by several Server/Client
+   * objects. While the python callback can only serve one consumer, the
+   * observer registry lets every consumer attach its own hook so it can filter
+   * the events down to the ones that concern its own endpoint.
+   */
   using SecurityEventObserver =
       std::function<void(TLSEventLevel, int, const std::string &,
                          const std::string &, const std::string &,
@@ -79,12 +93,23 @@ public:
   /**
    * @brief Destructor for the TransportSecurity class.
    *
-   * Clean up the TLS configuration structures
+   * Clean up the TLS configuration structures. A Server or Client that still
+   * references this instance keeps the TLS configuration alive until its
+   * native teardown completed, so lib60870 never dispatches an event into a
+   * destroyed configuration.
    */
   ~TransportSecurity();
 
   /**
    * @brief Handles TLS-related events during the TransportSecurity lifetime.
+   *
+   * lib60870 calls this handler directly on the handshake or connection thread,
+   * which carries no callback key of its own. The handler therefore declares a
+   * wildcard thread-owner marker (see Module::ScopedThreadOwner) before it
+   * resolves the instance: a python on_event callback may drop the last Server,
+   * Client, Connection or TransportSecurity reference, and that teardown must
+   * be deferred to a neutral thread instead of running on this call stack.
+   *
    * @param parameter A pointer to user-defined data or context associated with
    * the event.
    * @param eventLevel The severity level of the TLS event.
@@ -95,19 +120,19 @@ public:
   static void eventHandler(void *parameter, TLSEventLevel eventLevel,
                            int eventCode, const char *msg, TLSConnection con);
 
-  /** Register an internal observer. The owner key is used for safe removal. */
-  void addEventObserver(void *owner, SecurityEventObserver observer);
-
-  /** Remove an internal observer previously registered by owner. */
-  void removeEventObserver(void *owner);
-
   /**
    * @brief load x509 certificate from file with (optional encrypted) key from
    * file used to encrypt the connection
+   *
+   * lib60870 cannot clear an already loaded own certificate or key, so this
+   * can succeed only once per instance. If loading fails after the key was
+   * accepted, the instance is unusable: further calls and get() throw.
+   *
    * @param cert path to certificate file
    * @param key path to certificate private key file
    * @param passphrase passphrase to decrypt the certificate private key
-   * @throws std::invalid_argument if loading the certificate, the key or
+   * @throws std::invalid_argument if a certificate is already configured, a
+   * previous attempt failed, or loading the certificate, the key or
    * decrypting the key fails
    */
   void setCertificate(const std::string &cert, const std::string &key,
@@ -173,6 +198,28 @@ public:
                   TLSConfigVersion max = TLS_VERSION_NOT_SELECTED);
 
   /**
+   * @brief set python callback that is executed on TLS security events
+   * @param callable python callback or None to unset
+   * @throws std::invalid_argument if the callable signature does not match
+   */
+  void setOnEventCallback(py::object &callable);
+
+  /**
+   * @brief register an internal C++ observer for TLS security events
+   * @param owner key used to remove the observer again, typically the consumer
+   * @param observer callable invoked on every TLS event with
+   *        (level, code, message, peer, local, tlsVersion, cipherSuite,
+   *        peerCertificateSha256)
+   */
+  void addEventObserver(void *owner, SecurityEventObserver observer);
+
+  /**
+   * @brief remove an internal observer previously registered by owner
+   * @param owner key that was passed to addEventObserver
+   */
+  void removeEventObserver(void *owner);
+
+  /**
    * @brief Retrieves the current TLS configuration for use by client and server
    * instances.
    *
@@ -182,8 +229,17 @@ public:
    *
    * @return The current TLSConfiguration object containing the TLS security
    * settings.
+   * @throws std::invalid_argument if loading the own certificate failed
+   * partway, the configuration would otherwise run with a broken identity
    */
   TLSConfiguration get();
+
+  /**
+   * @brief test if a cipher suite offers no encryption (*_WITH_NULL_*)
+   * @param cipher cipher suite to test
+   * @return true if the suite transmits plaintext
+   */
+  static bool isNullCipherSuite(TLSCipherSuite cipher);
 
 private:
   /**
@@ -210,7 +266,32 @@ private:
   /// @brief toggle, if this config can still be modified or not
   std::atomic_bool readonly{false};
 
+/// @brief progress of the one-shot own certificate + key load
+  enum class OwnCertificateState { NONE, LOADED, FAILED };
+
+  /// @brief own certificate state, guarded by config_mutex
+  OwnCertificateState ownCertificateState{OwnCertificateState::NONE};
+
+  /// @brief serializes all setters against each other and against get(), so
+  /// the readonly check and the modification of config are atomic
+  std::mutex config_mutex;
+
+  /**
+   * @brief throw if the configuration is readonly, caller holds config_mutex
+   * @throws std::invalid_argument if get() was already called
+   */
+  void assertWritable() const;
+
+  /// @brief python callback for TLS security events
+  Module::Callback<void> py_onEvent{
+      "TransportSecurity.on_event",
+      "(tls: c104.TransportSecurity, level: c104.TlsEventLevel, code: int, "
+      "message: str, peer: str) -> None"};
+
+  /// @brief guards eventObserverMutex
   std::mutex eventObserverMutex{};
+
+  /// @brief registered internal observers, keyed by their owner
   std::map<void *, SecurityEventObserver> eventObservers{};
 
 public:
@@ -225,7 +306,7 @@ public:
    */
   std::string toString() const {
     std::ostringstream oss;
-    oss << "<104.TransportSecurity at " << std::hex << std::showbase
+    oss << "<c104.TransportSecurity at " << std::hex << std::showbase
         << reinterpret_cast<std::uintptr_t>(this) << ">";
     return oss.str();
   };

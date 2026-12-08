@@ -25,12 +25,18 @@
 #include <catch2/catch_session.hpp>
 #include <iostream>
 #include <pybind11/embed.h> // everything needed for embedding
+
+#include "types.h"
+
 namespace py = pybind11;
 
+// Implemented in test_message.cpp. Releases the process-lifetime test Servers
+// while the embedded interpreter is still alive (see
+// c104_tests_release_servers).
+void c104_tests_release_servers();
+
 int main(int argc, char *argv[]) {
-#ifdef _WIN32
-  system("chcp 65001 > nul");
-#endif
+  enableUtf8ConsoleOutput();
 
   py::scoped_interpreter guard{};
 
@@ -48,7 +54,27 @@ int main(int argc, char *argv[]) {
                  "be fully exercisable)\n";
   }
 
+#if defined(Py_GIL_DISABLED)
+  // On free-threaded builds the embedded c104 module must declare
+  // Py_MOD_GIL_NOT_USED (see PY_MODULE in src/python.cpp). Otherwise the
+  // import above re-enables the GIL for the whole test process and the suite
+  // runs with the GIL on, hiding the free-threaded code paths.
+  bool const gilEnabled =
+      py::cast<bool>(py::module_::import("sys").attr("_is_gil_enabled")());
+  if (gilEnabled) {
+    std::cerr << "[c104_tests] FAILURE: free-threaded build but the embedded "
+                 "c104 module re-enabled the GIL at import; the suite would "
+                 "not test free-threaded execution\n";
+    return 1;
+  }
+#endif
+
   int result = Catch::Session().run(argc, argv);
+
+  // Destroy the process-lifetime test Servers *before* the interpreter below is
+  // finalized: their destructors acquire the GIL and would segfault if they ran
+  // at static-teardown (after the interpreter is gone).
+  c104_tests_release_servers();
 
   return result;
 }

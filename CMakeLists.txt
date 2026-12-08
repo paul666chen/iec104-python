@@ -166,10 +166,15 @@ set(c104_SOURCES
     src/enums.cpp
     src/types.cpp
     src/types.h
+    src/ProtocolParameters.cpp
+    src/ProtocolParameters.h
     src/module/Callback.h
     src/module/ScopedGilAcquire.h
     src/module/ScopedGilRelease.h
+    src/module/ThreadOwner.h
+    src/module/TaskLimiter.h
     src/module/GilAwareMutex.h
+    src/module/GilState.h
     src/object/DateTime.cpp
     src/object/DateTime.h
     src/object/Information.h
@@ -219,15 +224,30 @@ target_compile_definitions(_c104 PRIVATE ${c104_PRIVATE_DEFINITIONS})
 #    AND EXISTS "${PROJECT_SOURCE_DIR}/tests/main.cpp")
 #   message(STATUS "Add catch2 and tests")
 
-#   add_executable(
-#     c104_tests
-#     ${c104_SOURCES}
-#     tests/test_object_datapoint.cpp
-#     tests/test_object_station.cpp
-#     tests/test_remote_message_batch.cpp
-#     tests/test_remote_message_helper.cpp
-#     tests/test_server_interrogation.cpp
-#     tests/main.cpp)
+#  add_executable(
+#    c104_tests
+#    ${c104_SOURCES}
+#    tests/test_object_datapoint.cpp
+#    tests/test_object_station.cpp
+#    tests/test_remote_message_batch.cpp
+#    tests/test_remote_message_helper.cpp
+#    tests/test_server_interrogation.cpp
+#    tests/test_enums_types.cpp
+#    tests/test_message.cpp
+#    tests/test_transport_security.cpp
+#    tests/test_object.cpp
+#    tests/test_server.cpp
+#    tests/test_connection_client.cpp
+#    tests/test_loopback.cpp
+#    tests/test_protocol_parameters.cpp
+#    tests/test_module_functions.cpp
+#    tests/test_callback_signature.cpp
+#    tests/test_point_logic.cpp
+#    tests/test_enum_sweep.cpp
+#    tests/test_teardown.cpp
+#    tests/test_security_low.cpp
+#    tests/test_gil_state.cpp
+#    tests/main.cpp)
 
 #   if(TARGET c104_tests)
 #     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)

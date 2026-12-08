@@ -26,6 +26,8 @@
 #include <pybind11/eval.h>
 #include <pybind11/pybind11.h>
 
+#include <cstring>
+
 #include "Server.h"
 #include "object/DataPoint.h"
 #include "object/Station.h"
@@ -92,8 +94,13 @@ TEST_CASE("Server interrogation originator address",
       .close = [](IMasterConnection self) {},
       .getPeerAddress =
           [](IMasterConnection self, char *addrBuf, int addrBufSize) {
-            memcpy(addrBuf, "127.0.0.1", addrBufSize);
-            return 0;
+            const char *addr = "127.0.0.1";
+            int len = (int)strlen(addr);
+            if (len >= addrBufSize)
+              return 0;
+            memcpy(addrBuf, addr, len);
+            addrBuf[len] = 0;
+            return len;
           },
       .getApplicationLayerParameters =
           [](IMasterConnection self) {
@@ -104,9 +111,14 @@ TEST_CASE("Server interrogation originator address",
 
   CS101_ASDU interrogationAsdu = CS101_ASDU_create(
       &alParams, false, CS101_COT_ACTIVATION, 123, 1, false, false);
+  CS101_ASDU_setTypeID(interrogationAsdu, C_IC_NA_1);
+  InformationObject qoi = (InformationObject)InterrogationCommand_create(
+      nullptr, 0, IEC60870_QOI_STATION);
+  CS101_ASDU_addInformationObject(interrogationAsdu, qoi);
+  InformationObject_destroy(qoi);
 
   // Create an IncomingMessage from the ASDU
-  Server::connectionEventHandler(server.get(), mockConnection,
+  Server::connectionEventHandler(server->getCallbackKey(), mockConnection,
                                  CS104_CON_EVENT_ACTIVATED);
   REQUIRE(server->isExistingConnection(mockConnection) == true);
   auto incomingMessage =
@@ -114,14 +126,15 @@ TEST_CASE("Server interrogation originator address",
   REQUIRE(incomingMessage->getOriginatorAddress() == 123);
 
   // We need to pass the raw pointer of server to interrogationHandler
-  Server::interrogationHandler(server.get(), mockConnection, interrogationAsdu,
-                               IEC60870_QOI_STATION);
+  Server::interrogationHandler(server->getCallbackKey(), mockConnection,
+                               interrogationAsdu, IEC60870_QOI_STATION);
   REQUIRE(data.con == 0);
   REQUIRE(data.term == 0);
   REQUIRE(data.send == 4); // con, batch1-part1, batch1-part2, term
   REQUIRE(data.oa ==
           std::vector<int>({123, 123, 123, 123})); // always expected OA
+  // con/term echo the interrogation command (1 element), batches carry points
   REQUIRE(data.ele ==
-          std::vector<int>({0, 48, 12, 0})); // expected number of elements
+          std::vector<int>({1, 48, 12, 1})); // expected number of elements
   // setDebug(Debug::None);
 }

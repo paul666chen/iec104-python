@@ -1,5 +1,5 @@
 /**
- * Copyright 2020-2025 Fraunhofer Institute for Applied Information Technology
+ * Copyright 2020-2026 Fraunhofer Institute for Applied Information Technology
  * FIT
  *
  * This file is part of iec104-python.
@@ -29,13 +29,15 @@
  *
  */
 
+#include <algorithm>
+#include <new>
+
 #include "Client.h"
 
 #include "module/ScopedGilAcquire.h"
 #include "module/ScopedGilRelease.h"
+#include "module/ThreadOwner.h"
 #include "remote/Helper.h"
-#include "remote/message/IncomingMessage.h"
-#include "remote/message/OutgoingMessage.h"
 
 using namespace Remote;
 using namespace std::chrono_literals;
@@ -47,17 +49,63 @@ Client::Client(const std::uint_fast16_t tick_rate_ms,
       security(std::move(transport_security)) {
   if (tickRate_ms < 50)
     throw std::range_error("tickRate_ms must be 50 or greater");
+  if (security) {
+    // freeze the configuration now, as documented, instead of at the first
+    // add_connection(); also rejects a half-loaded own certificate early
+    security->get();
+  }
   DEBUG_PRINT(Debug::Client, "Created");
 }
 
 Client::~Client() {
-  // stops and destroys the slave
-  stop();
+  // The last reference may have been dropped by a python callback, so this
+  // can run on a connection's receive thread (on_new_station, on_new_point,
+  // on_station_initialized) or on the run thread itself. Neither may be
+  // joined from itself, see Module::ScopedThreadOwner.
+  bool const onRunThread =
+      runThread && runThread->get_id() == std::this_thread::get_id();
 
+  enabled.store(false);
+  if (onRunThread) {
+    // thread_run() returns right after the current task, see ownerDestroyed()
+    Module::ScopedThreadOwner::markDestroyed(this);
+    runThread->detach();
+    delete runThread;
+    runThread = nullptr;
+  } else {
+    // the run thread may be waiting for the GIL inside a python callback, so
+    // it must be joined without holding it (pybind11 destroys with the GIL)
+    Module::ScopedGilRelease const scoped("Client.destroy");
+    stopRunThread();
+  }
+
+  // close all connections; the one whose receive thread we are running on
+  // cannot be closed here (CS104_Connection_close() would self-join), it is
+  // closed on a neutral thread once the handler returned
+  Remote::ConnectionVector deferred;
   {
+    Module::ScopedGilRelease const scoped("Client.destroy");
     std::lock_guard<Module::GilAwareMutex> const con_lock(connections_mutex);
+    for (auto &c : connections) {
+      if (Module::ScopedThreadOwner::isCurrentThreadOwnedBy(
+              c->getCallbackKey())) {
+        deferred.push_back(c);
+      } else {
+        c->disconnect();
+      }
+    }
     connections.clear();
   }
+  if (!deferred.empty()) {
+    std::thread([deferred = std::move(deferred)]() mutable {
+      for (auto &c : deferred) {
+        c->disconnect();
+      }
+      // may run ~Connection() here, on a thread lib60870 can be joined from
+      deferred.clear();
+    }).detach();
+  }
+
   DEBUG_PRINT(Debug::Client, "Removed");
 }
 
@@ -96,6 +144,20 @@ void Client::start() {
   DEBUG_PRINT(Debug::Client, "start] Started");
 }
 
+void Client::stopRunThread() {
+  // enabled is already false: pass through the mutex so that the run thread is
+  // either before its predicate check or blocked in wait(), then wake it.
+  // Notify unconditionally, running may not be set yet by a fresh thread.
+  { std::lock_guard<std::mutex> const lock(runThread_mutex); }
+  runThread_wait.notify_all();
+
+  if (runThread) {
+    runThread->join();
+    delete runThread;
+    runThread = nullptr;
+  }
+}
+
 void Client::stop() {
   Module::ScopedGilRelease const scoped("Client.stop");
 
@@ -106,15 +168,7 @@ void Client::stop() {
     return;
   }
 
-  if (running.load()) {
-    runThread_wait.notify_all();
-  }
-
-  if (runThread) {
-    runThread->join();
-    delete runThread;
-    runThread = nullptr;
-  }
+  stopRunThread();
 
   // stop all connections
   disconnectAll();
@@ -125,10 +179,12 @@ void Client::stop() {
 bool Client::isRunning() { return enabled; }
 
 void Client::setOriginatorAddress(uint_fast8_t address) {
-  std::uint_fast8_t const prev = originatorAddress.load();
+  std::uint_fast8_t const prev = originatorAddress.exchange(address);
   if (prev != address) {
-    originatorAddress.store(address);
-    for (auto &c : connections) {
+    // iterate a snapshot taken under connections_mutex: a concurrent
+    // add_connection()/remove_connection() must not invalidate the loop, and
+    // Connection::setOriginatorAddress() takes its own lock (no nesting)
+    for (auto &c : getConnections()) {
       if (c->getOriginatorAddress() == prev) {
         c->setOriginatorAddress(address);
       }
@@ -143,7 +199,7 @@ std::uint_fast8_t Client::getOriginatorAddress() const {
   return originatorAddress.load();
 }
 
-bool Client::hasConnections() {
+bool Client::hasConnections() const {
   std::lock_guard<Module::GilAwareMutex> const lock(connections_mutex);
 
   return !connections.empty();
@@ -235,16 +291,22 @@ Client::getConnectionFromCommonAddress(const std::uint_fast16_t commonAddress) {
 std::shared_ptr<Remote::Connection>
 Client::addConnection(const std::string &ip, const uint_fast16_t port,
                       const ConnectionInit init) {
-  if (hasConnection(ip, port)) {
-    std::cerr << "[c104.Client] add_connection] Connection already exists"
-              << std::endl;
-    return {nullptr};
+  std::string const conStr = Remote::connectionStringFormatter(ip, port);
+
+  // check and insert under the same lock, concurrent calls must not add the
+  // same connection twice
+  std::lock_guard<Module::GilAwareMutex> const lock(connections_mutex);
+  for (const auto &c : connections) {
+    if (c->getConnectionString() == conStr) {
+      std::cerr << "[c104.Client] add_connection] Connection already exists"
+                << std::endl;
+      return {nullptr};
+    }
   }
 
   DEBUG_PRINT(Debug::Client,
               "add_connection] IP " + ip + " | PORT " + std::to_string(port));
 
-  std::lock_guard<Module::GilAwareMutex> const lock(connections_mutex);
   auto connection = Remote::Connection::create(
       shared_from_this(), ip, port, commandTimeout_ms, init, security,
       originatorAddress.load());
@@ -253,7 +315,32 @@ Client::addConnection(const std::string &ip, const uint_fast16_t port,
   return connection;
 }
 
-void Client::reconnectAll() {
+bool Client::removeConnection(const std::string &ip,
+                              const std::uint_fast16_t port) {
+  std::string const conStr = Remote::connectionStringFormatter(ip, port);
+
+  std::shared_ptr<Remote::Connection> removed;
+  {
+    std::lock_guard<Module::GilAwareMutex> const lock(connections_mutex);
+    const auto it = std::ranges::find_if(connections, [&conStr](const auto &c) {
+      return c->getConnectionString() == conStr;
+    });
+    if (it == connections.end()) {
+      return false;
+    }
+    removed = *it;
+    connections.erase(it);
+  }
+
+  DEBUG_PRINT(Debug::Client, "remove_connection] IP " + ip + " | PORT " +
+                                 std::to_string(port));
+
+  // outside the lock: closing joins the receive thread, which may need it
+  removed->detach();
+  return true;
+}
+
+void Client::reconnectAll() const {
   Module::ScopedGilRelease const scoped("Client.reconnectAll");
 
   std::lock_guard<Module::GilAwareMutex> const con_lock(connections_mutex);
@@ -263,7 +350,7 @@ void Client::reconnectAll() {
   }
 }
 
-void Client::disconnectAll() {
+void Client::disconnectAll() const {
   Module::ScopedGilRelease const scoped("Client.disconnectAll");
 
   std::lock_guard<Module::GilAwareMutex> const con_lock(connections_mutex);
@@ -386,8 +473,60 @@ void Client::schedulePeriodicTask(const std::function<void()> &task,
   runThread_wait.notify_one();
 }
 
+std::size_t Client::getPendingTaskCount() const {
+  std::lock_guard<std::mutex> const lock(runThread_mutex);
+  return tasks.size();
+}
+
+std::size_t Client::runPendingTasksForTesting() {
+  std::size_t executed = 0;
+  while (true) {
+    std::function<void()> task;
+    {
+      std::unique_lock<std::mutex> lock(runThread_mutex);
+      if (tasks.empty() ||
+          std::chrono::steady_clock::now() < tasks.top().schedule_time) {
+        break; // nothing due, scheduled tasks stay queued
+      }
+      task = tasks.top().function;
+      tasks.pop();
+    }
+
+    // same containment as thread_run(): a throwing task must not abort the
+    // drain, and the queue entry is already gone
+    try {
+      task();
+    } catch (const std::exception &e) {
+      std::cerr << "[c104.Client] testing] Task aborted: " << e.what()
+                << std::endl;
+    }
+    ++executed;
+  }
+  return executed;
+}
+
+std::size_t Client::discardPendingTasksForTesting() {
+  std::lock_guard<std::mutex> const lock(runThread_mutex);
+  std::size_t const discarded = tasks.size();
+  if (discarded > 0) {
+    // same discard as thread_run() on stop: the destroyed std::functions
+    // release the notification tokens they captured
+    std::priority_queue<Task> empty;
+    std::swap(tasks, empty);
+  }
+  return discarded;
+}
+
+void Client::setTaskSchedulingFailureForTesting(bool enabled) {
+  failTaskSchedulingForTesting.store(enabled);
+}
+
 void Client::scheduleTask(const std::function<void()> &task,
                           std::int_fast32_t delay) {
+  if (failTaskSchedulingForTesting.load()) {
+    // stands in for the allocation failure of the queue insertion below
+    throw std::bad_alloc();
+  }
   {
     std::lock_guard<std::mutex> lock(runThread_mutex);
     if (delay < 0) {
@@ -402,6 +541,8 @@ void Client::scheduleTask(const std::function<void()> &task,
 }
 
 void Client::thread_run() {
+  // lets ~Client() detect that it runs on this thread, see ownerDestroyed()
+  Module::ScopedThreadOwner const owner(this);
   bool const debug = DEBUG_TEST(Debug::Client);
   running.store(true);
   while (enabled.load()) {
@@ -409,15 +550,24 @@ void Client::thread_run() {
 
     {
       std::unique_lock<std::mutex> lock(runThread_mutex);
+      // predicates re-check the state under the lock: a notify_all() from
+      // stopRunThread() that fires before wait() is entered is not lost
       if (tasks.empty()) {
-        runThread_wait.wait(lock);
+        runThread_wait.wait(
+            lock, [this] { return !enabled.load() || !tasks.empty(); });
         continue;
       }
       const auto top = tasks.top();
 
       auto now = std::chrono::steady_clock::now();
       if (now >= top.schedule_time) {
-        auto delay = now - top.schedule_time;
+        // time_point::min() is the "run immediately" sentinel (delay < 0);
+        // subtracting it from now would overflow, so only measure the delay
+        // for real scheduled times.
+        auto const is_immediate =
+            top.schedule_time == std::chrono::steady_clock::time_point::min();
+        auto delay = is_immediate ? std::chrono::steady_clock::duration::zero()
+                                  : now - top.schedule_time;
         if (delay > TASK_DELAY_THRESHOLD) {
           DEBUG_PRINT_CONDITION(
               debug, Debug::Client,
@@ -431,7 +581,10 @@ void Client::thread_run() {
         task = top.function;
         tasks.pop();
       } else {
-        runThread_wait.wait_until(lock, top.schedule_time);
+        runThread_wait.wait_until(lock, top.schedule_time, [this, &top] {
+          return !enabled.load() ||
+                 tasks.top().schedule_time < top.schedule_time;
+        });
         continue;
       }
     }
@@ -441,6 +594,12 @@ void Client::thread_run() {
     } catch (const std::exception &e) {
       std::cerr << "[c104.Client] loop] Task aborted: " << e.what()
                 << std::endl;
+    }
+
+    if (owner.ownerDestroyed()) {
+      // the task dropped the last reference to this client: ~Client()
+      // detached this thread, the object is gone, leave without touching it
+      return;
     }
   }
   {

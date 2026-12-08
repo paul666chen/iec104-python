@@ -1,7 +1,7 @@
 Change log
 ==========
 
-v2.2.2
+v2.3.0
 -------
 
 Features
@@ -12,10 +12,60 @@ Features
 - allow setting **Batch.originator_address** to manually send a batch to a specific originator.
 - support mathematical operations between instances of the same number class (UInt*, Int* and NormalizedFloat); the result will be of type int
 - support comparison between instances of the same number class (UInt*, Int* and NormalizedFloat)
+- add **Client.remove_connection(ip: str, port: int = 2404)** to close and remove a connection from a client
+- add **TransportSecurity.on_event(callable)** and the **c104.TlsEventLevel** enum to report TLS security events (e.g. certificate not trusted, common name mismatch, handshake failure, session established) to Python; previously they were only printed in debug mode
+
+Breaking changes
+^^^^^^^^^^^^^^^^
+
+- **BC callbacks fail closed instead of being removed** \
+  A callback that raises an exception or returns a value of the wrong type is no longer unregistered after the first error.
+  The exception (a ``TypeError`` for an invalid return value) is passed to ``sys.unraisablehook`` with the callable as ``object``, the handler stays active and the triggering request is rejected:
+
+  - **Server.on_connect**: the connection request is rejected (previously: handler removed, this and all further connections accepted)
+  - **Server.on_clock_sync**: the clock sync command is answered with a negative confirmation (previously: handler removed, confirmed positive)
+  - **Point.on_receive**: the message is answered with ``c104.ResponseState.FAILURE`` (previously: handler removed, confirmed positive)
+
+  A remote peer could previously strip a validation hook by provoking an exception in it (e.g. ``KeyError`` on an unknown ip) and pass unchecked afterwards.
+  The default ``sys.unraisablehook`` prints the traceback to stderr as before; install your own hook to alert, count or terminate the process on callback errors.
+- **BC Point.on_receive restores the previous value on failure** \
+  If the callback returns ``c104.ResponseState.FAILURE``, raises or returns an invalid value, the point's information is restored to ``previous_info`` after the callback returned.
+  Inside the callback ``point.value`` still shows the received value and ``previous_info`` the old one, as before.
+  Returning ``c104.ResponseState.SUCCESS`` or ``c104.ResponseState.NONE`` keeps the received value as before.
+- **BC ProtocolParameters are validated and locked while running** \
+  Writing to **Server.protocol_parameters** or **Connection.protocol_parameters** now raises ``ValueError`` for values outside the IEC 60870-5-104 ranges
+  (``send_window_size`` (k) 1..32767, ``receive_window_size`` (w) 1..32767 and w <= k, ``connection_timeout``/``message_timeout``/``confirm_interval`` (t0..t2) 1..255 s, ``keep_alive_interval`` (t3) 1..172800 s)
+  and ``RuntimeError`` while the server is running or the connection is not closed (previously: written unchecked into the live lib60870 parameter block,
+  where ``send_window_size = 0`` led to a zero-size allocation and a division by zero in the receive thread, a negative value to a NULL dereference).
+  Configure the parameters before ``start()`` / ``connect()``; when changing both window sizes set ``send_window_size`` first when increasing and ``receive_window_size`` first when decreasing.
+- **BC TransportSecurity certificate loading fails loudly** \
+  **TransportSecurity.set_certificate**, **TransportSecurity.set_ca_certificate** and **TransportSecurity.add_allowed_remote_certificate** now raise ``ValueError`` if the file is not a regular file or cannot be parsed
+  (previously: the result of the certificate load was ignored and directories passed the existence check, so the handshakes failed later without a hint).
+  **TransportSecurity.set_certificate** can be called only once per instance, a second call raises ``ValueError`` (previously it failed with a misleading passphrase error).
+  If the certificate fails to load after the private key was accepted, the instance cannot be repaired: further calls and passing it to a server or client raise ``ValueError``; create a new instance.
+- **BC TransportSecurity rejects unusable TLS versions and NULL ciphers** \
+  **TransportSecurity.set_version** raises ``ValueError`` for ``SSL_3_0``, ``TLS_1_0`` and ``TLS_1_1`` (not supported by the bundled mbedtls, such a configuration could never complete a handshake) and if ``max`` is lower than ``min``.
+  ``min=NOT_SELECTED`` now keeps the TLS 1.2 floor instead of removing it.
+  **TransportSecurity.set_ciphers** raises ``ValueError`` for cipher suites without encryption (``*_WITH_NULL_*``).
+- **BC Client freezes its TransportSecurity on creation** \
+  As documented, a **TransportSecurity** instance becomes read-only as soon as it is passed to **c104.Client** (previously only at the first **Client.add_connection**).
+- **BC Point.info stores a copy** \
+  Assigning an information object to **Point.info** stores a private copy. The assigned object is no longer modified (e.g. its timestamp is no longer dropped or injected to match the point type),
+  and assigning the same object to several points no longer makes them share their value.
+- **BC timestamps must be representable as CP56Time2a** \
+  ``recorded_at`` values before 2000-01-01 or from 2100-01-01 (UTC) raise ``ValueError`` (previously: pre-1970 timestamps encoded uninitialised stack bytes into the message, other years were silently wrapped into 2000..2099).
+- **BC flagged commands are rejected** \
+  A command ASDU carrying the test bit (T) or the P/N (negative) bit is no longer selected, executed or used to cancel a selection.
+  Such a message is answered with a negative ``UNKNOWN_COT`` confirmation, reported to **Server.on_unexpected_message** and leaves every point and selection
+  untouched (previously: both flags were ignored and the command reached ``select()``, ``execute()`` or ``cancelSelection()``).
+  Test-mode commands are not supported by ``c104`` and a negative activation is not a request, so neither is treated as one.
 
 Fixes
 ^^^^^^
 
+- document on every callback setter that **Server.stop()**, **Client.stop()**, **Client.disconnect_all()**, **Client.reconnect_all()**, **Client.remove_connection()**, **Connection.connect()** and **Connection.disconnect()** must not be called from within a callback
+- fix process abort when an internal mutex was contended for more than 100 ms inside a lib60870 callback (the mutex now blocks instead of throwing)
+- fix self-join and use-after-free when the last reference to a **Server**, **Client** or **Connection** is dropped inside a callback (e.g. ``server = None`` in ``on_connect``): the blocking part of the teardown is handed to a separate thread
 - server using the originator address from the command in all response messages (not only ACK and TERM) #74
 - fix tls handshake failures by disabling hostname verification per default #64
 - fix compilation issues on macOS
@@ -31,6 +81,37 @@ Fixes
 - fix potential memory out-of-bound read (up to 4 bytes) via crafted invalid ASDU in debug function **explain_bytes** and **explain_bytes_dict**, where the APDU length is manipulated.
 - **Point.related_io_address** is initialized with valid IOA 0 instead of None
 - **TransportSecurity.set_hostname_verification** is readonly once used in server or connection
+- fix segmentation fault in **Point.value**, **Point.quality** and related getters while an incoming message updates the point concurrently
+- fix segmentation fault in **Point.transmit** after the connection was closed (lib60870 update)
+- fix race conditions on **Station** and **Point** parent references during **remove_station** and **remove_point**
+- fix race conditions in callback result handling and **Information** timestamp getters (free-threaded builds)
+- fix python reference release without GIL, if a point, station, connection or server is destroyed by a background thread
+- fix potential deadlock in **Connection.connect**, **Connection.disconnect** and connection destruction while a callback waits for the GIL
+- fix memory leak in **Server.on_clock_sync**
+- fix race condition where a newly opened connection could stay muted (STARTDT never sent) and receive no data
+- fix **Server.protocol_parameters** and **Connection.protocol_parameters** not keeping their owner alive (use after free)
+- fix **Station.get_point(io_address=0)** always returning ``None`` although IOA 0 is a valid address: a client's default ``on_new_point`` handling therefore created a new, unreachable point for every monitoring message at IOA 0 and a malicious server could grow the station's point list without bound; point lookup is now a hash lookup instead of a linear scan and the client drops monitoring messages with undecodable information objects instead of creating points for them
+- fix select-and-execute ownership: a SELECT on an expired selection that another connection still holds now transfers the selection to the new connection and sends the activation termination to the previous owner (previously the stale owner's lock was silently extended while the new connection received a positive confirmation, so its EXECUTE failed)
+- fix selections outliving the connection that created them: selections are bound to a server-internal connection id and removed synchronously when the connection closes or the server stops, so a new connection that reuses the internal lib60870 connection object can neither EXECUTE without its own SELECT nor receive the previous connection's activation termination
+- fix memory leak of the select command copy when a connection with open selections closes or the server stops
+- fix race condition in **Client.originator_address** setter, which iterated the connection list without lock while connections could be added or removed concurrently (use after free)
+- fix crash (division by zero) in **Station.add_point** with ``report_ms`` if the station's server or client no longer exists; **Station.add_point** now raises ``RuntimeError`` for such an orphaned station
+- import on Windows no longer runs ``chcp 65001`` via ``system()`` (spawned ``cmd.exe`` resolving ``chcp`` from the current directory, flashed a console window in GUI apps and also changed the console input code page); the console output code page is set to UTF-8 via ``SetConsoleOutputCP`` instead
+- fix global common address check for incoming messages: only the broadcast commands (interrogation, counter interrogation, clock sync, reset process) may use common address 65535, other messages with it are rejected as documented
+- fix **Batch** treating information object addresses >= 65536 as their lower 16 bits ("Point already added" for distinct points, wrong sequence detection)
+- fix use after free when an **IncomingMessage** received in a callback is kept and used (e.g. ``message.raw``, ``message.next()``) after its client, server or connection was destroyed
+- fix messages passed to callbacks sharing the element pointer with the internal processing: they are independent copies now, so ``message.first()`` inside **Point.on_receive** can no longer cause an endless loop
+- fix responses to read commands (and the ``RETURN_INFO_REMOTE`` auto return of related points) being sent to every connected client instead of the requesting one only
+- fix unbounded memory growth if an **on_receive_raw**, **on_send_raw** or **on_unexpected_message** callback is slower than the incoming frame rate: at most 10000 notifications are queued per server or client, further ones are dropped with a rate-limited warning on stderr
+- fix raw message callbacks truncating frames longer than 255 bytes
+- fix concurrent **Client.add_connection** or automatic station creation adding the same connection or station twice
+- fix rare hang in **Server.stop()** / **Client.stop()** caused by a lost wake-up of the internal run loop
+- fix **NormalizedFloat** accepting ``NaN`` and integer number classes overflowing during arithmetic with large operands
+- fix initial value of a **C_DC_NA_1** point carrying a timestamp
+- fix **Server.max_connections** setter writing the lib60870 configuration while the server is running; a lower limit now applies to new connections immediately, a higher one at the next start
+- **c104.Server** validates the bind address (IPv4) and port; port 65535 is accepted for servers and connections
+- fix process abort if a callback argument cannot be converted to Python, if releasing a callback fails, or if a callback is released on a background thread while the interpreter shuts down
+- document that ``TransportSecurity(validate=False, only_known=False)`` performs no peer authentication, that **TransportSecurity.set_renegotiation_time(None)** only disables locally initiated renegotiation, and recommend **TransportSecurity.set_hostname_verification** with CA based validation
 
 
 v2.2.1

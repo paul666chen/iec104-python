@@ -36,6 +36,7 @@
 
 #include "module/Callback.h"
 #include "module/GilAwareMutex.h"
+#include "module/TaskLimiter.h"
 #include "remote/Connection.h"
 #include "remote/TransportSecurity.h"
 
@@ -113,7 +114,7 @@ public:
    * connections.
    * @return True if there are active connections, otherwise false.
    */
-  bool hasConnections();
+  bool hasConnections() const;
 
   /**
    * @brief Test if Client has open connections to clients
@@ -190,6 +191,16 @@ public:
                 ConnectionInit init = INIT_ALL);
 
   /**
+   * @brief close and remove an existing remote server connection from this
+   * client
+   * @param ip remote terminal units ip address
+   * @param port remote terminal units port
+   * @return true if the connection was removed, false if it does not exist
+   */
+  bool removeConnection(const std::string &ip,
+                        std::uint_fast16_t port = IEC_60870_5_104_DEFAULT_PORT);
+
+  /**
    * @brief Get Connection object for a certain commonAddress
    * @param commonAddress common address that should be reached via remote
    * connection
@@ -201,13 +212,13 @@ public:
   /**
    * @brief reestablish lost connections
    */
-  void reconnectAll();
+  void reconnectAll() const;
 
   /**
    * @brief close all connections to remote servers
    * @return information on operation success
    */
-  void disconnectAll();
+  void disconnectAll() const;
 
   /**
    * @brief set python callback that will be executed on incoming message from
@@ -298,6 +309,58 @@ public:
   void scheduleTask(const std::function<void()> &task,
                     std::int_fast32_t delay = 0);
 
+  /**
+   * @brief reserve a slot for a task that notifies Python about a peer frame
+   * @param what notification name used in the drop warning
+   * @return token to capture in the task, or nullptr if the notification has
+   * to be dropped because too many notifications are pending
+   */
+  Module::TaskLimiter::Token acquireNotificationToken(const char *what) {
+    return notificationLimiter.acquire(what);
+  }
+
+  /**
+   * @brief access the limiter of peer frame notification tasks (testing)
+   */
+  const Module::TaskLimiter &getNotificationLimiter() const {
+    return notificationLimiter;
+  }
+
+  /**
+   * @brief number of tasks currently waiting in the client task queue
+   * (testing)
+   * @details lets a test prove that repeated peer frames do not grow the queue
+   * @return amount of queued tasks
+   */
+  [[nodiscard]] std::size_t getPendingTaskCount() const;
+
+  /**
+   * @brief Execute every due task as if the run thread had executed it
+   * @details exposed for the state-change notification regression test of
+   * SECURITY.md M13; not part of the python API. The run thread must not be
+   * active, tasks scheduled for a later timestamp stay queued.
+   * @return amount of executed tasks
+   */
+  std::size_t runPendingTasksForTesting();
+
+  /**
+   * @brief Drop the queued tasks as a stopping run thread does
+   * @details exposed for the state-change notification regression test of
+   * SECURITY.md M13; not part of the python API.
+   * @return amount of discarded tasks
+   */
+  std::size_t discardPendingTasksForTesting();
+
+  /**
+   * @brief Make the next task scheduling attempts fail with a bad_alloc
+   * @details exposed for the handler regression test of SECURITY.md M13: it
+   * injects the allocation failures that a lib60870 callback must contain.
+   * The run thread must not be active while this is armed; not part of the
+   * python API.
+   * @param enabled whether scheduling attempts throw
+   */
+  void setTaskSchedulingFailureForTesting(bool enabled);
+
 private:
   /**
    * @brief Create a new remote connection handler instance that acts as a
@@ -340,6 +403,9 @@ private:
   /// @brief client thread state
   std::atomic_bool running{false};
 
+  /// @brief injected task scheduling failure state (testing)
+  std::atomic_bool failTaskSchedulingForTesting{false};
+
   /// @brief MUTEX Lock to access connectionMap
   mutable Module::GilAwareMutex connections_mutex{"Client::connections_mutex"};
 
@@ -347,6 +413,10 @@ private:
   Remote::ConnectionVector connections;
 
   std::priority_queue<Task> tasks;
+
+  /// @brief bounds tasks fed by peer frames (SECURITY)
+  Module::TaskLimiter notificationLimiter{
+      "c104.Client", Module::MAX_PENDING_NOTIFICATION_TASKS};
 
   /// @brief client thread to execute reconnects
   std::thread *runThread = nullptr;
@@ -376,6 +446,9 @@ private:
 
   /// @brief client thread function
   void thread_run();
+
+  /// @brief stop and join the client thread, must not be called from it
+  void stopRunThread();
 
   /**
    * @brief Get Connection object for a certain connection identified via

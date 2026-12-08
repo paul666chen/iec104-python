@@ -1,5 +1,5 @@
 /**
- * Copyright 2024-2024 Fraunhofer Institute for Applied Information Technology
+ * Copyright 2024-2026 Fraunhofer Institute for Applied Information Technology
  * FIT
  *
  * This file is part of iec104-python.
@@ -37,6 +37,9 @@ Information::Information(
     const std::optional<std::chrono::system_clock::time_point> recorded_at,
     const bool readonly)
     : recorded_at(recorded_at), readonly(readonly) {
+  if (recorded_at.has_value()) {
+    Assert_CP56Time2a(recorded_at.value());
+  }
   processed_at = std::chrono::system_clock::now();
 };
 
@@ -110,6 +113,9 @@ void Information::setRecordedAt(
   if (readonly) {
     return;
   }
+  if (val.has_value()) {
+    Assert_CP56Time2a(val.value());
+  }
   std::lock_guard<std::mutex> lock(mtx);
   recorded_at = val;
 }
@@ -121,8 +127,8 @@ void Information::setProcessedAt(std::chrono::system_clock::time_point val) {
 
 std::string Information::base_toString() const {
   std::ostringstream oss;
-  oss << "recorded_at=" << TimePoint_toString(recorded_at)
-      << ", processed_at=" << TimePoint_toString(processed_at)
+  oss << "recorded_at=" << TimePoint_toString(getRecordedAt())
+      << ", processed_at=" << TimePoint_toString(getProcessedAt())
       << ", readonly=" << bool_toString(readonly) << " at " << std::hex
       << std::showbase << reinterpret_cast<std::uintptr_t>(this);
   return oss.str();

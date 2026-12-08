@@ -1,5 +1,5 @@
 /**
- * Copyright 2020-2025 Fraunhofer Institute for Applied Information Technology
+ * Copyright 2020-2026 Fraunhofer Institute for Applied Information Technology
  * FIT
  *
  * This file is part of iec104-python.
@@ -32,9 +32,13 @@
 #ifndef C104_MODULE_CALLBACK_H
 #define C104_MODULE_CALLBACK_H
 
+#include <iostream>
+#include <optional>
 #include <utility>
 
 #include "module/GilAwareMutex.h"
+#include "module/GilState.h"
+#include "module/ScopedGilAcquire.h"
 #include "types.h"
 
 using namespace pybind11::literals;
@@ -57,6 +61,51 @@ public:
         remove_if(cb_signature.begin(), cb_signature.end(), isspace),
         cb_signature.end());
     signature = std::move(cb_signature);
+  }
+
+  // noncopyable: copies would duplicate the python reference without the GIL
+  CallbackBase(const CallbackBase &) = delete;
+  CallbackBase &operator=(const CallbackBase &) = delete;
+
+  /**
+   * @brief Releases the python reference with the GIL held.
+   *
+   * The owning object may be destroyed on a lib60870 or worker thread that
+   * dropped the last shared_ptr, so the GIL cannot be assumed here.
+   */
+  ~CallbackBase() {
+    try {
+      if (!Py_IsInitialized() || callback.is_none()) {
+        // interpreter is gone, or nothing worth releasing (None is never
+        // freed): leak instead of touching refcounts
+        callback.release();
+        return;
+      }
+      if (hasAttachedThreadState()) {
+        // holding the GIL, so finalization cannot start concurrently
+        if (Module::isFinalizing()) {
+          callback.release();
+        } else {
+          callback = py::object();
+        }
+        return;
+      }
+      // Foreign thread without a thread state, so without the GIL: checking
+      // Py_IsFinalizing() and then calling PyGILState_Ensure() races with
+      // interpreter shutdown, and PyGILState_Ensure() hangs the thread forever
+      // once finalization began (python >= 3.12). Hand the reference to the
+      // interpreter instead: Py_AddPendingCall() needs neither the GIL nor a
+      // thread state, the main thread drops the reference with the GIL held.
+      // If the call cannot be queued (queue full, interpreter shutting down),
+      // leak it.
+      PyObject *const obj = callback.release().ptr();
+      if (Py_AddPendingCall(&CallbackBase::releasePending, obj) != 0) {
+        DEBUG_PRINT(Debug::Callback,
+                    name + "] could not queue release, reference leaked");
+      }
+    } catch (...) {
+      // never throw from a destructor; worst case the reference leaks
+    }
   }
 
   /**
@@ -125,20 +174,152 @@ public:
   }
 
 protected:
+  /// @brief Py_AddPendingCall() target, runs on the main thread with the GIL
+  static int releasePending(void *obj) {
+    Py_XDECREF(static_cast<PyObject *>(obj));
+    return 0;
+  }
+
   /**
    * @brief Unsets the callback function.
    *
    * This function unsets the callback function by setting it to `py::none()`.
+   * Must be called with the GIL held: dropping the reference may run python
+   * code (__del__), a failure there is reported but never propagated.
    */
   void unset() noexcept(true) {
-    DEBUG_PRINT(Debug::Callback, "CLEAR " + name);
-    {
-      std::lock_guard<Module::GilAwareMutex> const lock(callback_mutex);
-      if (!callback.is_none()) {
-        callback = py::none();
+    try {
+      DEBUG_PRINT(Debug::Callback, "CLEAR " + name);
+      py::object previous;
+      {
+        std::lock_guard<Module::GilAwareMutex> const lock(callback_mutex);
+        if (callback.is_none()) {
+          return;
+        }
+        previous = std::exchange(callback, py::none());
       }
+      // previous is released here, outside of callback_mutex
+    } catch (...) {
+      std::cerr << "[c104.Callback] " << name
+                << "] unset failed, the callback may still be registered"
+                << std::endl;
     }
-    success = false;
+  }
+
+  /**
+   * @brief Take a snapshot of the callback reference.
+   *
+   * @return the callable, or py::none() if no callback is set
+   */
+  py::object snapshot() const {
+    std::lock_guard<Module::GilAwareMutex> const lock(callback_mutex);
+    return callback;
+  }
+
+  /**
+   * @brief Report an exception raised by the python callback.
+   *
+   * The handler stays registered: a remote peer must not be able to strip a
+   * validation hook by provoking an exception in it (callers treat a failed
+   * call as a rejected request instead). The exception is handed to
+   * sys.unraisablehook with the callable as context, exactly like python does
+   * for exceptions in __del__ or ctypes callbacks: the default hook prints
+   * the traceback to stderr, applications may install their own hook to
+   * alert, count or terminate. Must not throw, because call() is noexcept and
+   * runs on lib60870 threads.
+   *
+   * @param cb the callable that raised
+   * @param e the exception fetched by pybind11
+   */
+  void reportException(const py::object &cb, py::error_already_set &e) const
+      noexcept(true) {
+    DEBUG_PRINT(Debug::Callback,
+                name + "] raised, request rejected, handler kept");
+    try {
+      e.discard_as_unraisable(cb);
+    } catch (...) {
+      // the hook itself failed; python already dropped the error
+    }
+  }
+
+  /**
+   * @brief Report a return value that cannot be converted to the expected type.
+   *
+   * Raises a TypeError through sys.unraisablehook, see reportException() for
+   * the no-throw and keep-handler rationale.
+   *
+   * @param cb the callable that produced the value
+   * @param result_type the python type name of the returned value
+   */
+  void reportCastError(const py::object &cb,
+                       const std::string &result_type) const noexcept(true) {
+    DEBUG_PRINT(Debug::Callback, name + "] incompatible return value, "
+                                        "request rejected, handler kept");
+    try {
+      std::string expected = signature.substr(signature.find("->") + 2);
+      try {
+        auto inspect = py::module_::import("inspect");
+        auto sig = inspect.attr("signature")(cb);
+        expected =
+            py::cast<std::string>(py::str(sig.attr("return_annotation")));
+      } catch (...) {
+        // fall back to the annotation of the registered signature
+      }
+      std::string const msg =
+          name + ": cannot convert returned type " + result_type +
+          " to expected type " + expected +
+          ". Please make sure your callback function is returning an "
+          "instance of " +
+          expected + " or a compatible type.";
+      PyErr_SetString(PyExc_TypeError, msg.c_str());
+      PyErr_WriteUnraisable(cb.ptr());
+    } catch (...) {
+      PyErr_Clear();
+    }
+  }
+
+  /**
+   * @brief Discard a python error indicator left behind by a failed call.
+   *
+   * pybind11 raises the indicator (`set_error()`) *before* it throws, e.g. when
+   * an argument cannot be converted to a python object or a return value has an
+   * unregistered type. Containing the C++ exception alone would leave that
+   * indicator pending, and it would then be attributed to whatever python call
+   * runs next on this thread. Only called when a thread state is available: on
+   * a foreign thread without the GIL there is no indicator of ours to clear.
+   */
+  static void discardPendingError() noexcept(true) {
+    try {
+      if (hasAttachedThreadState() && PyErr_Occurred() != nullptr) {
+        PyErr_Clear();
+      }
+    } catch (...) {
+      // nothing left to report to
+    }
+  }
+
+  /**
+   * @brief Report a C++ exception thrown while invoking the callback.
+   *
+   * Covers everything that is neither a python exception nor a failed return
+   * value conversion, e.g. an argument that pybind11 cannot convert.
+   */
+  void reportUnknownError() const noexcept(true) {
+    try {
+      std::string what = "unknown error";
+      try {
+        throw;
+      } catch (const std::exception &e) {
+        what = e.what();
+      } catch (...) {
+      }
+      discardPendingError();
+      std::cerr << "[c104.Callback] " << name
+                << "] failed to invoke the callback: " << what
+                << ", request rejected, handler kept" << std::endl;
+    } catch (...) {
+      // stderr itself failed, nothing left to report to
+    }
   }
 
   /// @brief callback function reference
@@ -149,12 +330,6 @@ protected:
 
   /// @brief callback function signature, used for validation
   std::string signature{"() -> None"};
-
-  /// @brief store if last execution was successfully
-  std::atomic_bool success{false};
-
-  /// @brief timers used for performance measurements and debug logging
-  std::chrono::steady_clock::time_point begin, end;
 
   /// @brief mutex for accessing the callback object
   mutable Module::GilAwareMutex callback_mutex{"Callback::callback_mutex"};
@@ -176,114 +351,64 @@ public:
   /**
    * @brief Calls the callback function with the given values.
    *
+   * The result is returned by value instead of being stored in the object, so
+   * concurrent calls (free-threaded builds) can never observe each other's
+   * result. A callback that raises or returns an incompatible value stays
+   * registered; the caller decides what a missing result means (fail closed).
+   *
    * @tparam Types The types of the values to pass to the callback
    * @param values The values to pass to the callback
-   * @return bool True if the callback was called successfully, false otherwise
+   * @return the converted return value, or std::nullopt if no callback is set,
+   * the callback raised or the return value could not be converted to T
    */
-  template <typename... Types> bool call(Types &&...values) noexcept(true) {
-    std::unique_lock<Module::GilAwareMutex> lock(this->callback_mutex);
-    auto const cb = this->callback;
-    lock.unlock();
-
+  template <typename... Types>
+  std::optional<T> call(Types &&...values) noexcept(true) {
+    auto const cb = this->snapshot();
     if (cb.is_none()) {
-      return false;
+      return std::nullopt;
     }
 
+    // locals, not members: call() may run concurrently in free-threaded builds
+    std::chrono::steady_clock::time_point begin;
     if (DEBUG_TEST(Debug::Callback)) {
-      this->begin = std::chrono::steady_clock::now();
+      begin = std::chrono::steady_clock::now();
     }
 
+    std::optional<T> result;
+    std::string result_type{"None"};
+    bool called = false;
     try {
       py::object res = cb(std::forward<Types>(values)...);
+      called = true;
 
       // Safely get the result type as a string
       result_type = py::cast<std::string>(py::str(res.get_type()));
 
       // Cast the result to the expected type
       result = res.cast<T>();
-      this->success = true;
     } catch (py::error_already_set &e) {
-      this->success = PyErr_Occurred();
-      if (!this->success) {
-        std::cerr
-            << '\n'
-            << "------------------------------------------------------------"
-            << '\n'
-            << '\n'
-            << this->name << "] Error:" << std::endl;
-
-        auto traceback = py::module_::import("traceback");
-        traceback.attr("print_exception")(e.type(), e.value(), e.trace());
-
-        std::cerr
-            << "\nRemoved erroneous callback handler!\n\n"
-            << "------------------------------------------------------------"
-            << '\n'
-            << std::endl;
-        this->unset();
-      }
+      this->reportException(cb, e);
     } catch (py::builtin_exception &e) {
-      this->success = false;
-      std::cerr
-          << '\n'
-          << "------------------------------------------------------------"
-          << '\n'
-          << '\n'
-          << this->name << "] Error:\n"
-          << "TypeError: incompatible return value" << std::endl;
-
-      auto inspect = py::module_::import("inspect");
-      auto sig = inspect.attr("signature")(cb);
-      auto expected =
-          py::cast<std::string>(py::str(sig.attr("return_annotation")));
-      std::cerr << "Cannot convert returned type " << result_type
-                << " to expected type " << expected << ".\n"
-                << "Please make sure your callback function is returning an "
-                   "instance of "
-                << expected << " or a compatible type." << std::endl;
-
-      std::cerr
-          << "\nRemoved erroneous callback handler!\n\n"
-          << "------------------------------------------------------------"
-          << '\n'
-          << std::endl;
-      this->unset();
+      if (called) {
+        this->reportCastError(cb, result_type);
+      } else {
+        // an argument could not be converted, the callable never ran
+        this->reportUnknownError();
+      }
+    } catch (...) {
+      // e.g. an argument that cannot be converted to python or bad_alloc:
+      // call() is noexcept and runs on lib60870 threads, so fail closed
+      // instead of terminating the process
+      this->reportUnknownError();
     }
 
     if (DEBUG_TEST(Debug::Callback)) {
-      this->end = std::chrono::steady_clock::now();
       DEBUG_PRINT_CONDITION(true, Debug::Callback,
-                            name + "] Stats | TOTAL " +
-                                TICTOC(this->begin, this->end));
-    }
-
-    return this->success;
-  }
-
-  /**
-   * @brief Retrieves the result of a callback.
-   *
-   * @tparam T The type of the result
-   * @return T The result of the callback
-   * @throws std::invalid_argument if no result is set
-   */
-  T getResult() {
-    std::lock_guard<Module::GilAwareMutex> lock(this->callback_mutex);
-
-    if (!this->success) {
-      throw std::invalid_argument("No result set!");
+                            name + "] Stats | TOTAL " + TICTOCNOW(begin));
     }
 
     return result;
   }
-
-protected:
-  /// @brief callback return value
-  T result;
-
-  /// @brief string representing the python type of the result, i.e. str, int,
-  /// list[...]
-  std::string result_type{"None"};
 };
 
 /**
@@ -302,63 +427,43 @@ public:
   /**
    * @brief Calls the callback function with the given values.
    *
+   * A callback that raises stays registered.
+   *
    * @tparam Types The types of the values.
    * @param values The values to pass to the callback function.
    * @return bool Returns true if the callback function is called successfully,
-   * false otherwise.
+   * false if no callback is set or the callback raised.
    */
   template <typename... Types> bool call(Types &&...values) noexcept(true) {
-    std::unique_lock<Module::GilAwareMutex> lock(this->callback_mutex);
-    auto const cb = this->callback;
-    lock.unlock();
-
+    auto const cb = this->snapshot();
     if (cb.is_none()) {
       return false;
     }
 
+    // locals, not members: call() may run concurrently in free-threaded builds
+    std::chrono::steady_clock::time_point begin;
     if (DEBUG_TEST(Debug::Callback)) {
-      this->begin = std::chrono::steady_clock::now();
+      begin = std::chrono::steady_clock::now();
     }
 
+    bool success = false;
     try {
       cb(std::forward<Types>(values)...);
-      this->success = true;
+      success = true;
     } catch (py::error_already_set &e) {
-      this->success = PyErr_Occurred();
-      if (!this->success) {
-        std::cerr
-            << '\n'
-            << "------------------------------------------------------------"
-            << '\n'
-            << '\n'
-            << this->name << "] Error:" << std::endl;
-
-        auto traceback = py::module_::import("traceback");
-        traceback.attr("print_exception")(e.type(), e.value(), e.trace());
-
-        std::cerr
-            << "\nRemoved erroneous callback handler!\n\n"
-            << "------------------------------------------------------------"
-            << '\n'
-            << std::endl;
-        this->unset();
-      }
+      this->reportException(cb, e);
+    } catch (...) {
+      // see Callback<T>::call(): never terminate from a noexcept call
+      this->reportUnknownError();
     }
 
     if (DEBUG_TEST(Debug::Callback)) {
-      this->end = std::chrono::steady_clock::now();
       DEBUG_PRINT_CONDITION(true, Debug::Callback,
-                            name + "] Stats | TOTAL " +
-                                TICTOC(this->begin, this->end));
+                            name + "] Stats | TOTAL " + TICTOCNOW(begin));
     }
 
-    return this->success;
+    return success;
   }
-
-  /**
-   * @brief This callback does not provide a result
-   */
-  void getResult() {}
 };
 
 } // namespace Module
