@@ -478,6 +478,19 @@ PY_MODULE(m) {
              "command. The selection automatically ends by receiving the value "
              "command.");
 
+  py::enum_<CommandStage>(
+      m, "CommandStage",
+      "This enum selects which phase of a command sequence is transmitted, "
+      "which allows to control the S/E bit manually.")
+      .value("AUTO", COMMAND_STAGE_AUTO,
+             "Follow the point's command transmission mode")
+      .value("SELECT", COMMAND_STAGE_SELECT,
+             "Transmit the select command (S/E=1) only and stop there, the "
+             "execute command has to be sent afterwards in a separate call")
+      .value("EXECUTE", COMMAND_STAGE_EXECUTE,
+             "Transmit the execute command (S/E=0) only, no preceding select "
+             "command is sent");
+
   py::enum_<CS101_QualifierOfInterrogation>(
       m, "Qoi",
       "This enum contains all valid IEC60870 qualifier for an interrogation "
@@ -3205,7 +3218,7 @@ Example
            py::return_value_policy::copy)
       .def(
           "transmit", &Object::DataPoint::transmit,
-          R"def(transmit(self: c104.Point, cause: c104.Cot, originator: int = 0) -> bool
+          R"def(transmit(self: c104.Point, cause: c104.Cot, originator: int = 0, stage: c104.CommandStage = c104.CommandStage.AUTO) -> bool
 
 **Server-side point**
 report a measurement value to connected clients
@@ -3219,6 +3232,11 @@ cause: c104.Cot
     cause of the transmission
 originator: int
     set originator address other than 0 to specify a recipient in server context, not available in client context
+stage: c104.CommandStage
+    select which phase of the command sequence is transmitted, not available in server context:
+    CommandStage.AUTO follows the point's command transmission mode (default),
+    CommandStage.SELECT sends the select command (S/E=1) only,
+    CommandStage.EXECUTE sends the execute command (S/E=0) only
 
 Raises
 ------
@@ -3234,8 +3252,11 @@ Example
 -------
 >>> sv_measurement_point.transmit(cause=c104.Cot.SPONTANEOUS)
 >>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION)
+>>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.SELECT)
+>>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.EXECUTE)
 )def",
-          "cause"_a, "originator"_a = 0, py::return_value_policy::copy)
+          "cause"_a, "originator"_a = 0, "stage"_a = COMMAND_STAGE_AUTO,
+          py::return_value_policy::copy)
       .def("__repr__", &Object::DataPoint::toString);
 
   py::class_<Object::Information, std::shared_ptr<Object::Information>>(

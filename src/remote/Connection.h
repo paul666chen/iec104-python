@@ -397,12 +397,14 @@ public:
    * @brief transmit a command to a remote server
    * @param point control point
    * @param cause reason for transmission
+   * @param stage command phase to send (auto, select only or execute only)
    * @returns if operation was successful
    * @throws std::invalid_argument if point type is not supported for this
    * operation
    */
   bool transmit(std::shared_ptr<Object::DataPoint> point,
-                CS101_CauseOfTransmission cause);
+                CS101_CauseOfTransmission cause,
+                CommandStage stage = COMMAND_STAGE_AUTO);
 
   /**
    * @brief add command id to awaiting command result map

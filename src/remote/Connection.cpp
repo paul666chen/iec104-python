@@ -925,7 +925,8 @@ bool Connection::test(std::uint_fast16_t commonAddress, bool with_time,
 }
 
 bool Connection::transmit(std::shared_ptr<Object::DataPoint> point,
-                          const CS101_CauseOfTransmission cause) {
+                          const CS101_CauseOfTransmission cause,
+                          const CommandStage stage) {
   auto type = point->getType();
 
   // is a supported control command?
@@ -933,9 +934,14 @@ bool Connection::transmit(std::shared_ptr<Object::DataPoint> point,
     throw std::invalid_argument("Invalid point type");
   }
 
-  bool selectAndExecute = point->getCommandMode() == SELECT_AND_EXECUTE_COMMAND;
+  const bool selectPhase =
+      COMMAND_STAGE_SELECT == stage ||
+      (COMMAND_STAGE_AUTO == stage &&
+       point->getCommandMode() == SELECT_AND_EXECUTE_COMMAND);
+  const bool executePhase = COMMAND_STAGE_SELECT != stage;
+
   // send select command
-  if (selectAndExecute) {
+  if (selectPhase) {
     auto message = Message::PointCommand::create(point, true);
     message->setCauseOfTransmission(cause);
     // Select success ?
@@ -943,11 +949,16 @@ bool Connection::transmit(std::shared_ptr<Object::DataPoint> point,
       return false;
     }
   }
-  // send execute command
 
+  // a manual selection ends here, the execute command follows later
+  if (!executePhase) {
+    return true;
+  }
+
+  // send execute command
   auto message = Message::PointCommand::create(point, false);
   message->setCauseOfTransmission(cause);
-  if (selectAndExecute) {
+  if (selectPhase) {
     // wait for ACT_TERM after ACT_CON
     return command(std::move(message), true, COMMAND_AWAIT_CON_TERM);
   }

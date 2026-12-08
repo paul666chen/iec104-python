@@ -611,6 +611,23 @@ std::string
 CommandTransmissionMode_toString(const CommandTransmissionMode &mode);
 
 /**
+ * @brief command phase selection on transmit
+ *
+ * By default a client follows the point's command transmission mode, which
+ * either sends the execute command only (direct) or the select command and
+ * the execute command in one sequence (select-and-execute).
+ * Selecting a specific stage allows a client to send the select command
+ * (S/E=1) and the execute command (S/E=0) as two isolated steps, which is
+ * required to emulate standardized control sequences manually.
+ */
+enum CommandStage {
+  COMMAND_STAGE_AUTO,
+  COMMAND_STAGE_SELECT,
+  COMMAND_STAGE_EXECUTE,
+};
+std::string CommandStage_toString(const CommandStage &stage);
+
+/**
  * @brief Represents supported TLS cipher suites mapped to their corresponding
  * identifiers.
  *

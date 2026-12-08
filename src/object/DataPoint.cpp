@@ -1211,7 +1211,8 @@ bool DataPoint::read() {
 }
 
 bool DataPoint::transmit(const CS101_CauseOfTransmission cause,
-                         const uint_fast8_t originator) {
+                         const uint_fast8_t originator,
+                         const CommandStage stage) {
   DEBUG_PRINT(Debug::Point,
               "transmit_ex] " + std::string(TypeID_toString(type)) +
                   " at IOA " + std::to_string(informationObjectAddress));
@@ -1240,7 +1241,7 @@ bool DataPoint::transmit(const CS101_CauseOfTransmission cause,
         "Cannot use originator argument in client context. Set "
         "originator_address at connection instance instead.");
   }
-  return connection->transmit(shared_from_this(), cause);
+  return connection->transmit(shared_from_this(), cause, stage);
 }
 
 void DataPoint::detach() { station.reset(); }

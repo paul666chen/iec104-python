@@ -390,6 +390,19 @@ CommandTransmissionMode_toString(const CommandTransmissionMode &mode) {
   }
 }
 
+std::string CommandStage_toString(const CommandStage &stage) {
+  switch (stage) {
+  case COMMAND_STAGE_AUTO:
+    return "AUTO";
+  case COMMAND_STAGE_SELECT:
+    return "SELECT";
+  case COMMAND_STAGE_EXECUTE:
+    return "EXECUTE";
+  default:
+    return "UNKNOWN";
+  }
+}
+
 std::string
 UnexpectedMessageCause_toString(const UnexpectedMessageCause &cause) {
   switch (cause) {

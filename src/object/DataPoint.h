@@ -391,12 +391,14 @@ public:
    * @brief transmit point
    * @param cause cause of transmission
    * @param originator address of originator (only as server)
+   * @param stage command phase to send (only as client, ignored as server)
    * @return success information
    * @throws std::invalid_argument if parent station or connection reference is
    * invalid
    */
   bool transmit(CS101_CauseOfTransmission cause = CS101_COT_UNKNOWN_COT,
-                uint_fast8_t originator = 0);
+                uint_fast8_t originator = 0,
+                CommandStage stage = COMMAND_STAGE_AUTO);
 
   /**
    * @brief Remove reference to station, do not call this method, this is called
