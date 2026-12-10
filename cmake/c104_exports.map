@@ -1,0 +1,6 @@
+{
+  global:
+    PyInit__c104;
+  local:
+    *;
+};

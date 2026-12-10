@@ -10,6 +10,50 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_VERBOSE_MAKEFILE ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# ##############################################################################
+# GLIBC PTHREAD COMPAT SHIM
+# ##############################################################################
+# GCC 10+ 的 libstdc++ 在 <mutex>/<condition_variable> 中直接调用
+# pthread_mutex_clocklock / pthread_cond_clockwait，这两个符号是 glibc 2.30
+# 才引入的。在更旧的发行版（如 Debian buster / glibc 2.28）上编译会报
+# "was not declared in this scope"。
+#
+# 这里检测 glibc 版本，低于 2.30 时把等价实现（基于 pthread_mutex_timedlock /
+# pthread_cond_timedwait）编译进模块，并对所有 C++ 源文件 --include 声明头，
+# 使上游代码无需任何修改即可在新旧工具链上构建。
+#
+# 注意：只在类 Unix 平台做检测。Windows 的 MSVC 没有 <pthread.h>，若不排除，
+# check_cxx_source_compiles 会因找不到头文件而失败，被误判成「glibc 太旧」，
+# 进而在 Windows 上错误启用 shim 导致编译直接崩掉。
+set(C104_GLIBC_SHIM_SOURCE "")
+set(C104_GLIBC_SHIM_INCLUDE "")
+if(UNIX)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES pthread)
+    check_cxx_source_compiles("
+      #include <pthread.h>
+      #include <time.h>
+      int main(void) {
+        pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+        pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        struct timespec t = {0, 0};
+        pthread_cond_clockwait(&c, &m, CLOCK_MONOTONIC, &t);
+        pthread_mutex_clocklock(&m, CLOCK_MONOTONIC, &t);
+        return 0;
+      }" C104_HAVE_GLIBC_PTHREAD_CLOCK)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+
+    if(C104_HAVE_GLIBC_PTHREAD_CLOCK)
+        message(STATUS "glibc provides pthread_clock* (>= 2.30): no shim needed")
+    else()
+        message(STATUS "glibc lacks pthread_clock* (< 2.30): enabling pthread compat shim")
+        set(C104_GLIBC_SHIM_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/module/glibc_pthread_shim.cpp")
+        set(C104_GLIBC_SHIM_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/src/module/glibc_pthread_shim.h")
+    endif()
+else()
+    message(STATUS "non-Unix platform: pthread compat shim not applicable")
+endif()
+
 # enable link time optimization
 if (MINGW)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O1 -g0 -fno-lto")
@@ -208,13 +252,37 @@ set(c104_SOURCES
     src/object/Station.cpp
     src/python.cpp)
 
-pybind11_add_module(_c104 MODULE OPT_SIZE ${c104_SOURCES})
+pybind11_add_module(_c104 MODULE OPT_SIZE ${c104_SOURCES} ${C104_GLIBC_SHIM_SOURCE})
 
 if(c104_PRIVATE_LIBRARIES)
   target_link_libraries(_c104 PRIVATE ${c104_PRIVATE_LIBRARIES})
 endif()
 
 target_compile_definitions(_c104 PRIVATE ${c104_PRIVATE_DEFINITIONS})
+
+# 旧 glibc 上强制包含 shim 声明头，让 libstdc++ 的 <mutex>/<condition_variable>
+# 能看到 pthread_mutex_clocklock / pthread_cond_clockwait 的声明。
+if(C104_GLIBC_SHIM_INCLUDE)
+  target_compile_options(_c104 PRIVATE -include ${C104_GLIBC_SHIM_INCLUDE})
+endif()
+
+# ##############################################################################
+# LIBSTDC++ SYMBOL ISOLATION
+# ##############################################################################
+# 背景：若本模块把 libstdc++ 静态链接进 .so，而同进程内的其它 C++ 扩展
+# （例如 pyiec61850）动态链接 libstdc++，两者会各自持有一份 std::type_info
+# 与异常处理运行时，跨模块的 dynamic_cast / 异常匹配失败，表现为 pybind11
+# 抛莫名的 std::bad_cast。
+#
+# 在缺少足够新 libstdc++.so 的旧发行版上无法改成动态链接，因此改用链接器
+# 的符号版本脚本：本模块只导出 PyInit__c104，其余所有符号（含静态 libstdc++
+# 的全部符号）设为 local，避免污染进程全局符号表。
+if(UNIX AND NOT APPLE AND EXISTS "${PROJECT_SOURCE_DIR}/cmake/c104_exports.map")
+  target_link_options(
+    _c104 PRIVATE
+    "LINKER:--version-script=${PROJECT_SOURCE_DIR}/cmake/c104_exports.map"
+    "LINKER:--exclude-libs,ALL")
+endif()
 
 # ##############################################################################
 # Tests with Catch2

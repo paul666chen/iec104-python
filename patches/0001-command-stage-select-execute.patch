@@ -1,0 +1,270 @@
+From 26dca52baee82db983ace907c4f730f4c573e854 Mon Sep 17 00:00:00 2001
+From: paulchenshang <572305451@qq.com>
+Date: Tue, 8 Dec 2026 09:02:54 +0800
+Subject: [PATCH] =?UTF-8?q?feat:=20=E6=94=AF=E6=8C=81=E6=89=8B=E5=8A=A8?=
+ =?UTF-8?q?=E6=8E=A7=E5=88=B6=E5=91=BD=E4=BB=A4=E7=9A=84=E9=A2=84=E7=BD=AE?=
+ =?UTF-8?q?/=E6=89=A7=E8=A1=8C=E9=98=B6=E6=AE=B5?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新增 c104.CommandStage 枚举，让客户端能把 IEC 60870-5-104 控制命令的
+「选择(S/E=1)」与「执行(S/E=0)」拆成两次独立调用发出，而不是只能二选一：
+
+- AUTO（默认）：沿用测点自身的 command_mode，与旧行为完全一致；
+- SELECT：只发选择命令并等待激活确认，不自动补发执行；
+- EXECUTE：只发执行命令，不附加前置的选择。
+
+背景：标准的遥控流程是「预置 → 确认 → 执行 → 确认」两段握手。原实现里
+DataPoint::transmit() 只有 direct 与 select_and_execute 两种模式，
+后者会把两帧一次性连发，无法让调用方在两步之间做判断或等待人工确认，
+也就无法模拟主站的真实操作节奏，更无法单独测试「预置被拒」这类分支。
+
+实现要点：
+- Connection::transmit() 用 selectPhase/executePhase 两个布尔量决定发哪几帧。
+  SELECT 阶段在发完选择命令后直接 return，把执行留给后续调用；
+- EXECUTE 单独调用时不走 COMMAND_AWAIT_CON_TERM，只等执行命令自身的确认；
+- 所有新参数均带默认值 COMMAND_STAGE_AUTO，C++ 与 Python 侧的调用方
+  无需改动，不影响既有行为。
+
+Python 侧用法：
+    point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.SELECT)
+    point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.EXECUTE)
+
+仅客户端有效；服务端场景下该参数被忽略。
+---
+ src/enums.cpp             | 13 +++++++++++++
+ src/enums.h               | 17 +++++++++++++++++
+ src/object/DataPoint.cpp  |  5 +++--
+ src/object/DataPoint.h    |  4 +++-
+ src/python.cpp            | 25 +++++++++++++++++++++++--
+ src/remote/Connection.cpp | 21 ++++++++++++++++-----
+ src/remote/Connection.h   |  4 +++-
+ 7 files changed, 78 insertions(+), 11 deletions(-)
+
+diff --git a/src/enums.cpp b/src/enums.cpp
+index f285164..721e483 100644
+--- a/src/enums.cpp
++++ b/src/enums.cpp
+@@ -390,6 +390,19 @@ CommandTransmissionMode_toString(const CommandTransmissionMode &mode) {
+   }
+ }
+ 
++std::string CommandStage_toString(const CommandStage &stage) {
++  switch (stage) {
++  case COMMAND_STAGE_AUTO:
++    return "AUTO";
++  case COMMAND_STAGE_SELECT:
++    return "SELECT";
++  case COMMAND_STAGE_EXECUTE:
++    return "EXECUTE";
++  default:
++    return "UNKNOWN";
++  }
++}
++
+ std::string
+ UnexpectedMessageCause_toString(const UnexpectedMessageCause &cause) {
+   switch (cause) {
+diff --git a/src/enums.h b/src/enums.h
+index 035678f..4c2f518 100644
+--- a/src/enums.h
++++ b/src/enums.h
+@@ -610,6 +610,23 @@ enum CommandTransmissionMode {
+ std::string
+ CommandTransmissionMode_toString(const CommandTransmissionMode &mode);
+ 
++/**
++ * @brief command phase selection on transmit
++ *
++ * By default a client follows the point's command transmission mode, which
++ * either sends the execute command only (direct) or the select command and
++ * the execute command in one sequence (select-and-execute).
++ * Selecting a specific stage allows a client to send the select command
++ * (S/E=1) and the execute command (S/E=0) as two isolated steps, which is
++ * required to emulate standardized control sequences manually.
++ */
++enum CommandStage {
++  COMMAND_STAGE_AUTO,
++  COMMAND_STAGE_SELECT,
++  COMMAND_STAGE_EXECUTE,
++};
++std::string CommandStage_toString(const CommandStage &stage);
++
+ /**
+  * @brief Represents supported TLS cipher suites mapped to their corresponding
+  * identifiers.
+diff --git a/src/object/DataPoint.cpp b/src/object/DataPoint.cpp
+index 1c92914..3770186 100644
+--- a/src/object/DataPoint.cpp
++++ b/src/object/DataPoint.cpp
+@@ -1211,7 +1211,8 @@ bool DataPoint::read() {
+ }
+ 
+ bool DataPoint::transmit(const CS101_CauseOfTransmission cause,
+-                         const uint_fast8_t originator) {
++                         const uint_fast8_t originator,
++                         const CommandStage stage) {
+   DEBUG_PRINT(Debug::Point,
+               "transmit_ex] " + std::string(TypeID_toString(type)) +
+                   " at IOA " + std::to_string(informationObjectAddress));
+@@ -1240,7 +1241,7 @@ bool DataPoint::transmit(const CS101_CauseOfTransmission cause,
+         "Cannot use originator argument in client context. Set "
+         "originator_address at connection instance instead.");
+   }
+-  return connection->transmit(shared_from_this(), cause);
++  return connection->transmit(shared_from_this(), cause, stage);
+ }
+ 
+ void DataPoint::detach() { station.reset(); }
+diff --git a/src/object/DataPoint.h b/src/object/DataPoint.h
+index f7e245d..ef03493 100644
+--- a/src/object/DataPoint.h
++++ b/src/object/DataPoint.h
+@@ -391,12 +391,14 @@ public:
+    * @brief transmit point
+    * @param cause cause of transmission
+    * @param originator address of originator (only as server)
++   * @param stage command phase to send (only as client, ignored as server)
+    * @return success information
+    * @throws std::invalid_argument if parent station or connection reference is
+    * invalid
+    */
+   bool transmit(CS101_CauseOfTransmission cause = CS101_COT_UNKNOWN_COT,
+-                uint_fast8_t originator = 0);
++                uint_fast8_t originator = 0,
++                CommandStage stage = COMMAND_STAGE_AUTO);
+ 
+   /**
+    * @brief Remove reference to station, do not call this method, this is called
+diff --git a/src/python.cpp b/src/python.cpp
+index 4c9677b..f8223db 100644
+--- a/src/python.cpp
++++ b/src/python.cpp
+@@ -478,6 +478,19 @@ PY_MODULE(m) {
+              "command. The selection automatically ends by receiving the value "
+              "command.");
+ 
++  py::enum_<CommandStage>(
++      m, "CommandStage",
++      "This enum selects which phase of a command sequence is transmitted, "
++      "which allows to control the S/E bit manually.")
++      .value("AUTO", COMMAND_STAGE_AUTO,
++             "Follow the point's command transmission mode")
++      .value("SELECT", COMMAND_STAGE_SELECT,
++             "Transmit the select command (S/E=1) only and stop there, the "
++             "execute command has to be sent afterwards in a separate call")
++      .value("EXECUTE", COMMAND_STAGE_EXECUTE,
++             "Transmit the execute command (S/E=0) only, no preceding select "
++             "command is sent");
++
+   py::enum_<CS101_QualifierOfInterrogation>(
+       m, "Qoi",
+       "This enum contains all valid IEC60870 qualifier for an interrogation "
+@@ -3205,7 +3218,7 @@ Example
+            py::return_value_policy::copy)
+       .def(
+           "transmit", &Object::DataPoint::transmit,
+-          R"def(transmit(self: c104.Point, cause: c104.Cot, originator: int = 0) -> bool
++          R"def(transmit(self: c104.Point, cause: c104.Cot, originator: int = 0, stage: c104.CommandStage = c104.CommandStage.AUTO) -> bool
+ 
+ **Server-side point**
+ report a measurement value to connected clients
+@@ -3219,6 +3232,11 @@ cause: c104.Cot
+     cause of the transmission
+ originator: int
+     set originator address other than 0 to specify a recipient in server context, not available in client context
++stage: c104.CommandStage
++    select which phase of the command sequence is transmitted, not available in server context:
++    CommandStage.AUTO follows the point's command transmission mode (default),
++    CommandStage.SELECT sends the select command (S/E=1) only,
++    CommandStage.EXECUTE sends the execute command (S/E=0) only
+ 
+ Raises
+ ------
+@@ -3234,8 +3252,11 @@ Example
+ -------
+ >>> sv_measurement_point.transmit(cause=c104.Cot.SPONTANEOUS)
+ >>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION)
++>>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.SELECT)
++>>> cl_single_command_point.transmit(cause=c104.Cot.ACTIVATION, stage=c104.CommandStage.EXECUTE)
+ )def",
+-          "cause"_a, "originator"_a = 0, py::return_value_policy::copy)
++          "cause"_a, "originator"_a = 0, "stage"_a = COMMAND_STAGE_AUTO,
++          py::return_value_policy::copy)
+       .def("__repr__", &Object::DataPoint::toString);
+ 
+   py::class_<Object::Information, std::shared_ptr<Object::Information>>(
+diff --git a/src/remote/Connection.cpp b/src/remote/Connection.cpp
+index cd6a2cd..375df51 100644
+--- a/src/remote/Connection.cpp
++++ b/src/remote/Connection.cpp
+@@ -925,7 +925,8 @@ bool Connection::test(std::uint_fast16_t commonAddress, bool with_time,
+ }
+ 
+ bool Connection::transmit(std::shared_ptr<Object::DataPoint> point,
+-                          const CS101_CauseOfTransmission cause) {
++                          const CS101_CauseOfTransmission cause,
++                          const CommandStage stage) {
+   auto type = point->getType();
+ 
+   // is a supported control command?
+@@ -933,9 +934,14 @@ bool Connection::transmit(std::shared_ptr<Object::DataPoint> point,
+     throw std::invalid_argument("Invalid point type");
+   }
+ 
+-  bool selectAndExecute = point->getCommandMode() == SELECT_AND_EXECUTE_COMMAND;
++  const bool selectPhase =
++      COMMAND_STAGE_SELECT == stage ||
++      (COMMAND_STAGE_AUTO == stage &&
++       point->getCommandMode() == SELECT_AND_EXECUTE_COMMAND);
++  const bool executePhase = COMMAND_STAGE_SELECT != stage;
++
+   // send select command
+-  if (selectAndExecute) {
++  if (selectPhase) {
+     auto message = Message::PointCommand::create(point, true);
+     message->setCauseOfTransmission(cause);
+     // Select success ?
+@@ -943,11 +949,16 @@ bool Connection::transmit(std::shared_ptr<Object::DataPoint> point,
+       return false;
+     }
+   }
+-  // send execute command
+ 
++  // a manual selection ends here, the execute command follows later
++  if (!executePhase) {
++    return true;
++  }
++
++  // send execute command
+   auto message = Message::PointCommand::create(point, false);
+   message->setCauseOfTransmission(cause);
+-  if (selectAndExecute) {
++  if (selectPhase) {
+     // wait for ACT_TERM after ACT_CON
+     return command(std::move(message), true, COMMAND_AWAIT_CON_TERM);
+   }
+diff --git a/src/remote/Connection.h b/src/remote/Connection.h
+index 038f9f4..578dded 100644
+--- a/src/remote/Connection.h
++++ b/src/remote/Connection.h
+@@ -397,12 +397,14 @@ public:
+    * @brief transmit a command to a remote server
+    * @param point control point
+    * @param cause reason for transmission
++   * @param stage command phase to send (auto, select only or execute only)
+    * @returns if operation was successful
+    * @throws std::invalid_argument if point type is not supported for this
+    * operation
+    */
+   bool transmit(std::shared_ptr<Object::DataPoint> point,
+-                CS101_CauseOfTransmission cause);
++                CS101_CauseOfTransmission cause,
++                CommandStage stage = COMMAND_STAGE_AUTO);
+ 
+   /**
+    * @brief add command id to awaiting command result map
+-- 
+2.55.0.windows.3
+
